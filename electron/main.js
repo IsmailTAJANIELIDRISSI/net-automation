@@ -3381,6 +3381,8 @@ async function scanSingleAcheminement(rootFolderPath, entryName) {
       currency: mergedCurrency,
       totalValue: mergedTotalValue,
       valueRangeAck: saved.valueRangeAck ?? false,
+      valueConfirmed: saved.valueConfirmed ?? null,
+      fretConfirmed: saved.fretConfirmed ?? null,
       _editedFields: Array.isArray(saved._editedFields)
         ? saved._editedFields
         : [],
@@ -3471,6 +3473,10 @@ const SAVED_FIELDS = [
   // re-scans/restarts and edits aren't overwritten by re-extraction.
   "valueRangeAck",
   "_editedFields",
+  // Partiel: operator's ✓ on Valeur totale+devise and Valeur fret+devise MAWB
+  // (snapshot "MAD|266766.85"; void once the values change).
+  "valueConfirmed",
+  "fretConfirmed",
   // "Issuing Carrier's Agent Name and City" (MAWB field) + AliExpress (AE)
   // detection derived from it — flags a card for value verification.
   "issuingAgent",

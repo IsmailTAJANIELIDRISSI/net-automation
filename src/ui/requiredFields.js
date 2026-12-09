@@ -26,6 +26,29 @@ export function getMissingRequiredFields(ach) {
   }).map(([, label]) => label);
 }
 
+// ── Partiel: operator must confirm (✓) the amounts and their currencies ────────
+// A confirmation stores a snapshot of what was confirmed ("MAD|266766.85"), so it
+// only counts while the values still match: any edit or MAWB re-scan that
+// changes the amount or the currency voids it automatically.
+const norm = (v) => String(v ?? "").trim();
+export const valueConfirmKey = (ach) =>
+  `${norm(ach?.currency || "MAD").toUpperCase()}|${norm(ach?.totalValue)}`;
+export const fretConfirmKey = (ach) =>
+  `${norm(ach?.mawbCurrency).toUpperCase()}|${norm(ach?.fretValue)}`;
+export const isValueConfirmed = (ach) =>
+  ach?.valueConfirmed === valueConfirmKey(ach);
+export const isFretConfirmed = (ach) =>
+  ach?.fretConfirmed === fretConfirmKey(ach);
+
+/** Labels of what a partiel LTA still needs confirmed; [] = OK (or not partiel). */
+export function getPartielUnconfirmed(ach) {
+  if (!ach?.partiel) return [];
+  const out = [];
+  if (!isValueConfirmed(ach)) out.push("Valeur totale + devise");
+  if (!isFretConfirmed(ach)) out.push("Valeur fret + devise MAWB");
+  return out;
+}
+
 // Sanity bounds for the declared "Valeur totale", by currency. A value outside
 // the range (often a bad manifest read) must be confirmed by the operator before
 // the LTA is processed — for both DS Combinée and Partiel LTAs. No bounds for

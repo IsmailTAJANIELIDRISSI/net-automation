@@ -3,7 +3,44 @@ import StatusBadge from "./StatusBadge.jsx";
 import {
   getMissingRequiredFields,
   getValueRangeIssue,
+  getPartielUnconfirmed,
+  valueConfirmKey,
+  fretConfirmKey,
+  isValueConfirmed,
+  isFretConfirmed,
 } from "../requiredFields.js";
+
+/** Icon-only ✓ toggle: grey/amber until confirmed, green once confirmed. */
+function ConfirmButton({ confirmed, disabled, onToggle, what }) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      disabled={disabled}
+      aria-pressed={confirmed}
+      aria-label={confirmed ? `${what} confirmé — annuler` : `Confirmer ${what}`}
+      title={
+        confirmed
+          ? `${what} confirmé ✓ (cliquer pour annuler)`
+          : `Confirmer ${what} — obligatoire avant de lancer`
+      }
+      className={`flex-shrink-0 w-9 rounded border flex items-center justify-center
+                  transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                    confirmed
+                      ? "bg-emerald-600 border-emerald-500 text-white hover:bg-emerald-500"
+                      : "bg-slate-900 border-amber-600/70 text-slate-500 hover:text-amber-300 hover:border-amber-400"
+                  }`}
+    >
+      <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true">
+        <path
+          fillRule="evenodd"
+          d="M16.7 5.3a1 1 0 0 1 0 1.4l-8 8a1 1 0 0 1-1.4 0l-4-4a1 1 0 1 1 1.4-1.4L8 12.6l7.3-7.3a1 1 0 0 1 1.4 0z"
+          clipRule="evenodd"
+        />
+      </svg>
+    </button>
+  );
+}
 
 /**
  * Card representing one acheminement folder.
@@ -65,6 +102,14 @@ export default function AcheminementCard({
   // The LTA cannot be launched until they are all filled.
   const missingRequired = getMissingRequiredFields(ach);
   const hasMissingRequired = missingRequired.length > 0;
+
+  // Partiel: Valeur totale + devise and Valeur fret + devise MAWB must each be
+  // confirmed (✓) before launching. Changing a value voids its confirmation.
+  const valueOk = isValueConfirmed(ach);
+  const fretOk = isFretConfirmed(ach);
+  const unconfirmed = getPartielUnconfirmed(ach);
+  const toggleConfirm = (key, ok, snapshot) =>
+    onChange(id, key, ok ? null : snapshot);
 
   // Local state for the signed-serie input (prefilled with the validated serie)
   // Start EMPTY — the operator types the serie shown in BADR AFTER signing (only
@@ -317,10 +362,6 @@ export default function AcheminementCard({
                 />
               </div>
             ))}
-            <p className="text-[11px] text-slate-500 leading-snug">
-              Remplissez toutes les séquences, ou laissez-les toutes vides pour
-              que l'app cherche les lots dans BADR.
-            </p>
           </div>
         )}
         {showPartielSeries && (
@@ -392,6 +433,16 @@ export default function AcheminementCard({
                              : "border-slate-700 focus:border-emerald-500 focus:ring-emerald-500/50"
                          }`}
             />
+            {ach.partiel && (
+              <ConfirmButton
+                what="Valeur totale + devise"
+                confirmed={valueOk}
+                disabled={isRunning || isDone}
+                onToggle={() =>
+                  toggleConfirm("valueConfirmed", valueOk, valueConfirmKey(ach))
+                }
+              />
+            )}
           </div>
         </div>
       </div>
@@ -508,19 +559,29 @@ export default function AcheminementCard({
             <label className="text-xs text-slate-400 font-medium">
               Devise MAWB
             </label>
-            <input
-              type="text"
-              value={ach.mawbCurrency ?? ""}
-              disabled={isRunning || isDone}
-              maxLength={3}
-              placeholder="USD"
-              onChange={(e) =>
-                onChange(id, "mawbCurrency", e.target.value.toUpperCase())
-              }
-              className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-sm
-                         text-slate-100 focus:border-yellow-500 focus:ring-1 focus:ring-yellow-500/50
-                         disabled:opacity-50 disabled:cursor-not-allowed transition-colors w-24"
-            />
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={ach.mawbCurrency ?? ""}
+                disabled={isRunning || isDone}
+                maxLength={3}
+                placeholder="USD"
+                onChange={(e) =>
+                  onChange(id, "mawbCurrency", e.target.value.toUpperCase())
+                }
+                className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-sm
+                           text-slate-100 focus:border-yellow-500 focus:ring-1 focus:ring-yellow-500/50
+                           disabled:opacity-50 disabled:cursor-not-allowed transition-colors w-24"
+              />
+              <ConfirmButton
+                what="Valeur fret + devise MAWB"
+                confirmed={fretOk}
+                disabled={isRunning || isDone}
+                onToggle={() =>
+                  toggleConfirm("fretConfirmed", fretOk, fretConfirmKey(ach))
+                }
+              />
+            </div>
           </div>
           {field("qteFacturee", "Quantité facturée", "ex: 1618", "number")}
         </div>
@@ -620,6 +681,11 @@ export default function AcheminementCard({
               ⚠ Champs obligatoires manquants : {missingRequired.join(", ")}
             </p>
           )}
+          {unconfirmed.length > 0 && !isRunning && (
+            <p className="text-[11px] text-amber-400 bg-amber-900/20 border border-amber-700/40 rounded px-2 py-1">
+              ⚠ À confirmer (✓) : {unconfirmed.join(", ")}
+            </p>
+          )}
           <div className="mt-1 flex gap-2">
             <button
               onClick={() => onRun(ach)}
@@ -632,7 +698,8 @@ export default function AcheminementCard({
                 (!!ach.refMismatch && !ach.manifestRef) ||
                 !!ach.mawbMismatch ||
                 (hasMissingRequired && !isRunning) ||
-                valueBlocked
+                valueBlocked ||
+                unconfirmed.length > 0
               }
               title={
                 ach.mawbMismatch
@@ -641,7 +708,9 @@ export default function AcheminementCard({
                     ? valueIssue.message
                     : hasMissingRequired
                       ? `Champs obligatoires manquants : ${missingRequired.join(", ")}`
-                      : undefined
+                      : unconfirmed.length > 0
+                        ? `À confirmer (✓) : ${unconfirmed.join(", ")}`
+                        : undefined
               }
               className={`flex-1 py-2 rounded-lg text-sm font-semibold transition-all duration-200
             ${

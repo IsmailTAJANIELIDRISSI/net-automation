@@ -1,0 +1,51 @@
+// Partiel ✓ confirmation of Valeur totale+devise and Valeur fret+devise MAWB.
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  getPartielUnconfirmed,
+  valueConfirmKey,
+  fretConfirmKey,
+} from "../src/ui/requiredFields.js";
+
+const base = {
+  partiel: true,
+  currency: "MAD",
+  totalValue: "266766.85",
+  fretValue: "36289.45",
+  mawbCurrency: "MYR",
+};
+const confirmed = (a) => ({
+  ...a,
+  valueConfirmed: valueConfirmKey(a),
+  fretConfirmed: fretConfirmKey(a),
+});
+
+test("partiel: nothing confirmed → both listed, LTA can't start", () => {
+  assert.deepEqual(getPartielUnconfirmed(base), [
+    "Valeur totale + devise",
+    "Valeur fret + devise MAWB",
+  ]);
+});
+
+test("partiel: both ✓ → can start", () => {
+  assert.deepEqual(getPartielUnconfirmed(confirmed(base)), []);
+});
+
+test("changing an amount or a currency after ✓ voids that confirmation only", () => {
+  const ok = confirmed(base);
+  assert.deepEqual(getPartielUnconfirmed({ ...ok, currency: "USD" }), ["Valeur totale + devise"]);
+  assert.deepEqual(getPartielUnconfirmed({ ...ok, totalValue: "266766.8" }), ["Valeur totale + devise"]);
+  assert.deepEqual(getPartielUnconfirmed({ ...ok, mawbCurrency: "USD" }), ["Valeur fret + devise MAWB"]);
+  assert.deepEqual(getPartielUnconfirmed({ ...ok, fretValue: "1" }), ["Valeur fret + devise MAWB"]);
+});
+
+test("un-ticking (null) → unconfirmed again", () => {
+  assert.deepEqual(
+    getPartielUnconfirmed({ ...confirmed(base), fretConfirmed: null }),
+    ["Valeur fret + devise MAWB"],
+  );
+});
+
+test("non-partiel LTA: no confirmation needed (flow unchanged)", () => {
+  assert.deepEqual(getPartielUnconfirmed({ ...base, partiel: false }), []);
+});

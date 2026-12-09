@@ -5,6 +5,19 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-09 — Partiel card: ✓ confirm amounts + currencies before launch
+
+**Problem:** on partiel LTAs the operator sometimes launched without checking Valeur totale + devise or Valeur fret MAWB + devise MAWB. MAWB extraction can misread them (e.g. MYR).
+
+**Change:**
+- `AcheminementCard.jsx`: on partiel cards there is a small icon-only ✓ button next to Valeur totale (currency + amount) and next to Devise MAWB (fret + devise). "Lancer" stays disabled, with "⚠ À confirmer (✓) : …", until both are green. The séquence hint text was removed to save space.
+- `requiredFields.js`: `getPartielUnconfirmed`. A ✓ stores a snapshot such as `MAD|266766.85`, so changing the amount or currency (by hand, re-scan or Rescan MAWB) un-confirms it automatically. Non-partiel cards need no confirmation.
+- `App.jsx`: "Tout lancer" skips unconfirmed partiels and logs why. The refresh merge keeps the snapshots.
+- `electron/main.js`: `valueConfirmed` / `fretConfirmed` are in SAVED_FIELDS and the scan result, so they survive restarts.
+- Tests: `test/partielConfirm.test.mjs` (`npm test` now also runs `*.test.mjs`).
+
+**Files changed:** `src/ui/components/AcheminementCard.jsx`, `src/ui/requiredFields.js`, `src/ui/App.jsx`, `electron/main.js`, `package.json`, `test/partielConfirm.test.mjs`
+
 ## 2026-12-09 — DS Combinée email + PDF carry the DS série from Portnet
 
 **Problem:** once Portnet accepts the DS Combinée, the Consultation row's "Référence DS" (e.g. `30100020260008511X`) holds the DS série `0008511X`. It is empty until acceptance. The email and the PDF only showed the LTA.

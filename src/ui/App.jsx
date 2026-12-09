@@ -6,6 +6,7 @@ import ZoomControl from "./components/ZoomControl.jsx";
 import {
   getMissingRequiredFields,
   getValueRangeIssue,
+  getPartielUnconfirmed,
 } from "./requiredFields.js";
 
 /**
@@ -33,6 +34,8 @@ function computeLaunchable(list) {
     if (NON_LAUNCHABLE_PHASES.has(a.automationState?.phase)) return false;
     // Out-of-range Valeur totale must be confirmed by the operator first.
     if (getValueRangeIssue(a) && !a.valueRangeAck) return false;
+    // Partiel: amounts + currencies must be confirmed (✓) on the card.
+    if (getPartielUnconfirmed(a).length > 0) return false;
     return getMissingRequiredFields(a).length === 0;
   });
 }
@@ -358,6 +361,9 @@ export default function App() {
           currency,
           totalValue,
           valueRangeAck: changed ? false : p?.valueRangeAck ?? a.valueRangeAck,
+          // Snapshots — they void themselves if the values no longer match.
+          valueConfirmed: p?.valueConfirmed ?? a.valueConfirmed,
+          fretConfirmed: p?.fretConfirmed ?? a.fretConfirmed,
           _editedFields: [...edited],
           manifestPdfExtract: a.manifestPdfExtract ?? p?.manifestPdfExtract,
           automationState: a.automationState ?? p?.automationState,
@@ -618,6 +624,8 @@ export default function App() {
           reason = `champs obligatoires manquants : ${missing.join(", ")}`;
         } else if (vIssue && !a.valueRangeAck) {
           reason = `${vIssue.message} À confirmer sur la carte avant lancement`;
+        } else if (getPartielUnconfirmed(a).length > 0) {
+          reason = `à confirmer (✓) sur la carte : ${getPartielUnconfirmed(a).join(", ")}`;
         }
       }
       if (reason) addLog("warn", "UI", `${a.name}: ignoré — ${reason}.`);
