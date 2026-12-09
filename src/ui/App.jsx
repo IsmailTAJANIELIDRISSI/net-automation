@@ -365,6 +365,7 @@ export default function App() {
           valueConfirmed: p?.valueConfirmed ?? a.valueConfirmed,
           fretConfirmed: p?.fretConfirmed ?? a.fretConfirmed,
           shipperConfirmed: p?.shipperConfirmed ?? a.shipperConfirmed,
+          qteConfirmed: p?.qteConfirmed ?? a.qteConfirmed,
           _editedFields: [...edited],
           manifestPdfExtract: a.manifestPdfExtract ?? p?.manifestPdfExtract,
           automationState: a.automationState ?? p?.automationState,

@@ -42,6 +42,9 @@ export const isFretConfirmed = (ach) =>
   ach?.fretConfirmed === fretConfirmKey(ach);
 export const isShipperConfirmed = (ach) =>
   !!norm(ach?.shipperName) && ach?.shipperConfirmed === shipperConfirmKey(ach);
+export const qteConfirmKey = (ach) => norm(ach?.qteFacturee);
+export const isQteConfirmed = (ach) =>
+  !!norm(ach?.qteFacturee) && ach?.qteConfirmed === qteConfirmKey(ach);
 
 /** Labels of what a partiel LTA still needs confirmed; [] = OK (or not partiel). */
 export function getPartielUnconfirmed(ach) {
@@ -50,6 +53,7 @@ export function getPartielUnconfirmed(ach) {
   if (!isShipperConfirmed(ach)) out.push("Expéditeur");
   if (!isValueConfirmed(ach)) out.push("Valeur totale + devise");
   if (!isFretConfirmed(ach)) out.push("Valeur fret + devise MAWB");
+  if (!isQteConfirmed(ach)) out.push("Quantité facturée");
   return out;
 }
 

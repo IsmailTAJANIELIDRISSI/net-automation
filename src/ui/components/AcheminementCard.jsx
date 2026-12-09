@@ -7,9 +7,11 @@ import {
   valueConfirmKey,
   fretConfirmKey,
   shipperConfirmKey,
+  qteConfirmKey,
   isValueConfirmed,
   isFretConfirmed,
   isShipperConfirmed,
+  isQteConfirmed,
 } from "../requiredFields.js";
 
 /** Icon-only ✓ toggle: grey/amber until confirmed, green once confirmed. */
@@ -110,6 +112,7 @@ export default function AcheminementCard({
   const valueOk = isValueConfirmed(ach);
   const fretOk = isFretConfirmed(ach);
   const shipperOk = isShipperConfirmed(ach);
+  const qteOk = isQteConfirmed(ach);
   const unconfirmed = getPartielUnconfirmed(ach);
   const toggleConfirm = (key, ok, snapshot) =>
     onChange(id, key, ok ? null : snapshot);
@@ -604,7 +607,29 @@ export default function AcheminementCard({
               />
             </div>
           </div>
-          {field("qteFacturee", "Quantité facturée", "ex: 1618", "number")}
+          <div className="flex flex-col gap-1">
+            <label className="text-xs text-slate-400 font-medium">
+              Quantité facturée
+            </label>
+            <div className="flex gap-2">
+              <input
+                type="number"
+                value={ach.qteFacturee ?? ""}
+                placeholder="ex: 1618"
+                disabled={isRunning || isDone}
+                onChange={(e) => onChange(id, "qteFacturee", e.target.value)}
+                className={`flex-1 min-w-0 ${inputClass}`}
+              />
+              <ConfirmButton
+                what="Quantité facturée"
+                confirmed={qteOk}
+                disabled={isRunning || isDone || !String(ach.qteFacturee ?? "").trim()}
+                onToggle={() =>
+                  toggleConfirm("qteConfirmed", qteOk, qteConfirmKey(ach))
+                }
+              />
+            </div>
+          </div>
         </div>
       )}
 

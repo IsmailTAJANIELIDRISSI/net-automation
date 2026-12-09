@@ -3384,6 +3384,7 @@ async function scanSingleAcheminement(rootFolderPath, entryName) {
       valueConfirmed: saved.valueConfirmed ?? null,
       fretConfirmed: saved.fretConfirmed ?? null,
       shipperConfirmed: saved.shipperConfirmed ?? null,
+      qteConfirmed: saved.qteConfirmed ?? null,
       _editedFields: Array.isArray(saved._editedFields)
         ? saved._editedFields
         : [],
@@ -3479,6 +3480,7 @@ const SAVED_FIELDS = [
   "valueConfirmed",
   "fretConfirmed",
   "shipperConfirmed",
+  "qteConfirmed",
   // "Issuing Carrier's Agent Name and City" (MAWB field) + AliExpress (AE)
   // detection derived from it — flags a card for value verification.
   "issuingAgent",
