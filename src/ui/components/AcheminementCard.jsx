@@ -6,8 +6,10 @@ import {
   getPartielUnconfirmed,
   valueConfirmKey,
   fretConfirmKey,
+  shipperConfirmKey,
   isValueConfirmed,
   isFretConfirmed,
+  isShipperConfirmed,
 } from "../requiredFields.js";
 
 /** Icon-only ✓ toggle: grey/amber until confirmed, green once confirmed. */
@@ -107,6 +109,7 @@ export default function AcheminementCard({
   // confirmed (✓) before launching. Changing a value voids its confirmation.
   const valueOk = isValueConfirmed(ach);
   const fretOk = isFretConfirmed(ach);
+  const shipperOk = isShipperConfirmed(ach);
   const unconfirmed = getPartielUnconfirmed(ach);
   const toggleConfirm = (key, ok, snapshot) =>
     onChange(id, key, ok ? null : snapshot);
@@ -547,11 +550,29 @@ export default function AcheminementCard({
                 </div>
               </div>
             ) : (
-              field(
-                "shipperName",
-                "Expéditeur (société)",
-                "ex: SHANGHAI FIXLINK...",
-              )
+              <div className="flex flex-col gap-1">
+                <label className="text-xs text-slate-400 font-medium">
+                  Expéditeur (société)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={ach.shipperName ?? ""}
+                    placeholder="ex: SHANGHAI FIXLINK..."
+                    disabled={isRunning || isDone}
+                    onChange={(e) => onChange(id, "shipperName", e.target.value)}
+                    className={`flex-1 min-w-0 ${inputClass}`}
+                  />
+                  <ConfirmButton
+                    what="Expéditeur"
+                    confirmed={shipperOk}
+                    disabled={isRunning || isDone || !String(ach.shipperName ?? "").trim()}
+                    onToggle={() =>
+                      toggleConfirm("shipperConfirmed", shipperOk, shipperConfirmKey(ach))
+                    }
+                  />
+                </div>
+              </div>
             )}
           </div>
           {field("fretValue", "Valeur fret MAWB", "ex: 1200.00", "number")}

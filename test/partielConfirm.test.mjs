@@ -5,10 +5,12 @@ import {
   getPartielUnconfirmed,
   valueConfirmKey,
   fretConfirmKey,
+  shipperConfirmKey,
 } from "../src/ui/requiredFields.js";
 
 const base = {
   partiel: true,
+  shipperName: "SHANGHAI FIXLINK CO LTD",
   currency: "MAD",
   totalValue: "266766.85",
   fretValue: "36289.45",
@@ -18,16 +20,25 @@ const confirmed = (a) => ({
   ...a,
   valueConfirmed: valueConfirmKey(a),
   fretConfirmed: fretConfirmKey(a),
+  shipperConfirmed: shipperConfirmKey(a),
 });
 
-test("partiel: nothing confirmed → both listed, LTA can't start", () => {
+test("partiel: nothing confirmed → all three listed, LTA can't start", () => {
   assert.deepEqual(getPartielUnconfirmed(base), [
+    "Expéditeur",
     "Valeur totale + devise",
     "Valeur fret + devise MAWB",
   ]);
 });
 
-test("partiel: both ✓ → can start", () => {
+test("Expéditeur: edit voids its ✓; an empty name can't count as confirmed", () => {
+  const ok = confirmed(base);
+  assert.deepEqual(getPartielUnconfirmed({ ...ok, shipperName: "OTHER CO" }), ["Expéditeur"]);
+  const empty = { ...base, shipperName: "" };
+  assert.deepEqual(getPartielUnconfirmed(confirmed(empty)), ["Expéditeur"]);
+});
+
+test("partiel: all ✓ → can start", () => {
   assert.deepEqual(getPartielUnconfirmed(confirmed(base)), []);
 });
 

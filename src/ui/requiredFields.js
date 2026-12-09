@@ -35,15 +35,19 @@ export const valueConfirmKey = (ach) =>
   `${norm(ach?.currency || "MAD").toUpperCase()}|${norm(ach?.totalValue)}`;
 export const fretConfirmKey = (ach) =>
   `${norm(ach?.mawbCurrency).toUpperCase()}|${norm(ach?.fretValue)}`;
+export const shipperConfirmKey = (ach) => norm(ach?.shipperName).toUpperCase();
 export const isValueConfirmed = (ach) =>
   ach?.valueConfirmed === valueConfirmKey(ach);
 export const isFretConfirmed = (ach) =>
   ach?.fretConfirmed === fretConfirmKey(ach);
+export const isShipperConfirmed = (ach) =>
+  !!norm(ach?.shipperName) && ach?.shipperConfirmed === shipperConfirmKey(ach);
 
 /** Labels of what a partiel LTA still needs confirmed; [] = OK (or not partiel). */
 export function getPartielUnconfirmed(ach) {
   if (!ach?.partiel) return [];
   const out = [];
+  if (!isShipperConfirmed(ach)) out.push("Expéditeur");
   if (!isValueConfirmed(ach)) out.push("Valeur totale + devise");
   if (!isFretConfirmed(ach)) out.push("Valeur fret + devise MAWB");
   return out;

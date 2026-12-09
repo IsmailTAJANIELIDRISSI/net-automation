@@ -364,6 +364,7 @@ export default function App() {
           // Snapshots — they void themselves if the values no longer match.
           valueConfirmed: p?.valueConfirmed ?? a.valueConfirmed,
           fretConfirmed: p?.fretConfirmed ?? a.fretConfirmed,
+          shipperConfirmed: p?.shipperConfirmed ?? a.shipperConfirmed,
           _editedFields: [...edited],
           manifestPdfExtract: a.manifestPdfExtract ?? p?.manifestPdfExtract,
           automationState: a.automationState ?? p?.automationState,
