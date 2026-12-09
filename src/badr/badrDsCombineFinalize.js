@@ -20,6 +20,33 @@ class BADRDsCombineFinalize {
    * 1. Downloading the Autorisation d'Entree PDF
    * 2. Declaring Scelles
    */
+  /**
+   * DS série as shown in Portnet's "Référence DS" after acceptance: the part
+   * after "3010002026" — série padded to 7 digits + clé.
+   * ("8511", "X") or ("8511X") → "0008511X". Returns "" when nothing usable.
+   */
+  static formatDsSerie(serie, cle) {
+    let s = String(serie ?? "").trim();
+    let c = String(cle ?? "").trim();
+    if (!c) {
+      const m = s.match(/^(\d+)\s*([A-Za-z])$/); // whole badrRef "8511X"
+      if (m) [, s, c] = m;
+    }
+    const digits = s.replace(/\D/g, "");
+    if (!digits || !/^[A-Za-z]$/.test(c)) return "";
+    return `${digits.padStart(7, "0")}${c.toUpperCase()}`;
+  }
+
+  // DS_[rank]_acheminement_entree_marchandise_[lotReference]_[dsSerie].pdf
+  static pdfFileName({ suggested, ltaRank, lotReference, dsSerie }) {
+    const tail = dsSerie ? `_${dsSerie}` : "";
+    if (ltaRank && lotReference) {
+      return `DS_${ltaRank}_acheminement_entree_marchandise_${lotReference}${tail}.pdf`;
+    }
+    const base = String(suggested || "DS_acheminement_entree_marchandise.pdf");
+    return base.replace(/(\.pdf)?$/i, `${tail}.pdf`);
+  }
+
   async processFinalization(
     bureau,
     regime,
@@ -293,16 +320,15 @@ class BADRDsCombineFinalize {
       }
     }
 
-    // Rename PDF with LTA rank and lot reference if provided
-    let pdfFileName = download.suggestedFilename(); // default: "DS_acheminement_entree_marchdandise.pdf"
-
-    if (ltaRank && lotReference) {
-      // Construct: DS_[rank]_acheminement_entree_marchandise_[lotReference].pdf
-      pdfFileName = `DS_${ltaRank}_acheminement_entree_marchandise_${lotReference}.pdf`;
-      log.info(`Using custom PDF name: ${pdfFileName}`);
-    } else {
-      log.info(`Downloading PDF with default name: ${pdfFileName}`);
-    }
+    // Rename PDF with LTA rank, lot reference and the DS série Portnet gave on
+    // acceptance (e.g. "0008511X").
+    const pdfFileName = BADRDsCombineFinalize.pdfFileName({
+      suggested: download.suggestedFilename(), // "DS_acheminement_entree_marchdandise.pdf"
+      ltaRank,
+      lotReference,
+      dsSerie: BADRDsCombineFinalize.formatDsSerie(serie, cle),
+    });
+    log.info(`PDF name: ${pdfFileName}`);
 
     const downloadPath = this.tempDownloadDir
       ? path.join(this.tempDownloadDir, pdfFileName)

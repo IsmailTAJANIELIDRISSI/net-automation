@@ -5,6 +5,17 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-09 — DS Combinée email + PDF carry the DS série from Portnet
+
+**Problem:** once Portnet accepts the DS Combinée, the Consultation row's "Référence DS" (e.g. `30100020260008511X`) holds the DS série `0008511X`. It is empty until acceptance. The email and the PDF only showed the LTA.
+
+**Change:**
+- `badrDsCombineFinalize.js`: new static `formatDsSerie(serie, cle)` turns the stored `badrRef` (`8511X`) back into `0008511X` (série padded to 7 digits + clé), and `pdfFileName(...)` builds the name. The PDF is now `DS_1er_acheminement_entree_marchandise_607-57113755_0008511X.pdf`.
+- `electron/main.js` `finalizeAcceptedOnBadr`: the subject is `1er acheminement DS Combinée LTA N° 607-57113755 - 0008511X` and the body adds `Réf. DS série : 0008511X`. Every finalize path (first try, retries, resume) goes through here. If the série can't be formatted, the old subject, body and name are kept.
+- Tests: `test/dsSerie.test.js`.
+
+**Files changed:** `src/badr/badrDsCombineFinalize.js`, `electron/main.js`, `test/dsSerie.test.js`
+
 ## 2026-11-27 — Partiel: one declaration instead of two; documents annexed last
 
 **Problem:** a partiel run opened a throw-away declaration for the pré-contrôle (Préapurement DS + colis/poids check). It then went back to Accueil, opened a second declaration and registered the same lots in Préapurement DS again. In both flows the documents were annexed in the middle of the declaration: in BADR partiel before Demandes/Articles, and in Portnet DS Combinée before Demandes diverses.

@@ -1434,13 +1434,18 @@ async function finalizeAcceptedOnBadr(acheminement, badrRef) {
     // Email the downloaded DS PDF to the configured recipients.
     // lotReference is the LTA/MAWB reference (from the manifest/MAWB filename),
     // NOT the scellés — that is the number we want in the subject.
+    // + the DS série Portnet assigned on acceptance ("Référence DS"
+    // 30100020260008511X → "0008511X"), in the subject and the body.
     const dsRef = lotReference || badrRef;
+    const dsSerie = BADRDsCombineFinalize.formatDsSerie(parsedSerie, parsedCle);
+    const subject = buildAcheminementSubject(folderName, "DS Combinée", dsRef);
     await sendNotification({
-      subject: buildAcheminementSubject(folderName, "DS Combinée", dsRef),
+      subject: dsSerie ? `${subject} - ${dsSerie}` : subject,
       text:
         `Bonjour,\n\n` +
-        `Veuillez trouver ci-joint la déclaration DS Combinée (entrée marchandise) pour la LTA N° ${dsRef}.\n\n` +
-        `-- MedAfrica --`,
+        `Veuillez trouver ci-joint la déclaration DS Combinée (entrée marchandise) pour la LTA N° ${dsRef}.\n` +
+        (dsSerie ? `Réf. DS série : ${dsSerie}\n` : "") +
+        `\n-- MedAfrica --`,
       attachments: dsPdfPath ? [{ path: dsPdfPath }] : [],
     }).catch(() => {});
 
