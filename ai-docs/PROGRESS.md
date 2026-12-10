@@ -5,6 +5,19 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-10 — Partiel: one lot is judged by colis/poids, not by the lot count
+
+**Problem:** LTA 72-73788746, a real partiel, stopped with "Un seul lot trouvé … cette LTA est une DS combinée" because its 2nd vol was not in BADR yet. Since 2026-11-26, one lot over the 2 weeks meant "DS combinée" without any check. That was the trade-off noted then.
+
+**Change:**
+- `electron/main.js` `runPartielDumFlow`: a single lot now goes through the same pré-contrôle (Préapurement DS) as 2+ lots.
+  - Lot colis < manifest → `partiel_waiting_lots` "En attente du 2ème vol", with the same email, screenshot and badge as Step 5.
+  - Lot colis = manifest → stop with the DS combinée message, which now shows the colis it compared (and a weight gap if any).
+  - Pré-contrôle failed → stop "vérification impossible, relancez". A one-lot DUM Normale is never built on a guess.
+- `badrLotLookup.js` `singleLotMessage(ref, check)` takes the pré-contrôle totals. `badrDumNormalPartiel.js` `_step5_preapurement` also returns the totals when OK.
+
+**Files changed:** `electron/main.js`, `src/badr/badrLotLookup.js`, `src/badr/badrDumNormalPartiel.js`, `test/partielLotSearch.test.js`
+
 ## 2026-12-09 — DS Combinée email + PDF carry the DS série from Portnet
 
 **Problem:** once Portnet accepts the DS Combinée, the Consultation row's "Référence DS" (e.g. `30100020260008511X`) holds the DS série `0008511X`. It is empty until acceptance. The email and the PDF only showed the LTA.

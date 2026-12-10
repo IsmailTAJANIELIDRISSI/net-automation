@@ -2368,14 +2368,10 @@ async function runPartielDumFlow(acheminement) {
       return { success: false, error: "Partiels not collected" };
     }
 
-    if (lotOutcome === "single_lot") {
-      // One lot over the whole 14-day window → not a partiel LTA.
-      const error = BADRLotLookup.singleLotMessage(resolvedRef);
-      updateAutomationState(folderPath, { phase: "error", error });
-      sendLog("warn", "BADR", `"${id}" — ${error}`);
-      sendProgress(id, "error", { error });
-      return { success: false, error, reason: "partiel_single_lot" };
-    }
+    // One lot only: the lot count can't tell "DS combinée" from "partiel whose
+    // 2nd vol isn't in BADR yet" — the pré-contrôle below decides from the lot's
+    // colis/poids in Préapurement DS (short of the manifest → wait for vol 2).
+    const singleLot = lotOutcome === "single_lot";
 
     // Persist partiels array + lots_found phase
     const existing = readAcheminementFile(folderPath);
@@ -2400,11 +2396,15 @@ async function runPartielDumFlow(acheminement) {
     // open and the real run continues in it: Entête → … (no Accueil, no second
     // Préapurement DS). Mismatch or a failed check → Accueil + full flow, as before.
     let keptPrecheck = null;
+    // Single lot: verdict of the pré-contrôle ({ res } or { error }).
+    let singleLotCheck = null;
     try {
       sendLog(
         "info",
         "BADR",
-        `"${id}" — pré-contrôle pré-apurement des ${lotResult.partiels.length} lots (avant de remplir la déclaration)…`,
+        singleLot
+          ? `"${id}" — 1 seul lot trouvé — pré-contrôle colis/poids en Préapurement DS pour savoir si un 2ème vol est attendu…`
+          : `"${id}" — pré-contrôle pré-apurement des ${lotResult.partiels.length} lots (avant de remplir la déclaration)…`,
       );
       const pre = new BADRDumNormalPartiel(badrConn.page);
       const preRes = await pre.precheckLots(
@@ -2415,7 +2415,13 @@ async function runPartielDumFlow(acheminement) {
         },
         badrConn,
       );
-      if (preRes?.mismatch) {
+      if (preRes?.mismatch && preRes.kind === "waiting_vol") {
+        // Colis short of the manifest → more vols to come (also for 1 lot).
+        preMismatch = { res: preRes, patch: pre.mismatchStatePatch(preRes) };
+      } else if (singleLot) {
+        // The one lot already holds every colis → nothing else to wait for.
+        singleLotCheck = { res: preRes };
+      } else if (preRes?.mismatch) {
         preMismatch = { res: preRes, patch: pre.mismatchStatePatch(preRes) };
       } else if (preRes) {
         keptPrecheck = preRes;
@@ -2426,11 +2432,17 @@ async function runPartielDumFlow(acheminement) {
         );
       }
     } catch (preErr) {
-      sendLog(
-        "warn",
-        "BADR",
-        `"${id}" — pré-contrôle des lots indisponible (${preErr.message}) — poursuite avec le flux normal.`,
-      );
+      if (singleLot) {
+        // Can't judge a single lot without the check → stop (retryable), never
+        // build a one-lot DUM Normale on a guess.
+        singleLotCheck = { error: preErr };
+      } else {
+        sendLog(
+          "warn",
+          "BADR",
+          `"${id}" — pré-contrôle des lots indisponible (${preErr.message}) — poursuite avec le flux normal.`,
+        );
+      }
     }
     // Mismatch / failed check only: LEAVE the throw-away declaration → back to
     // the BADR Accueil home page. While a declaration is open BADR swaps the left
@@ -2451,6 +2463,15 @@ async function runPartielDumFlow(acheminement) {
       // (En attente du Nème vol / poids différent) and sets the card badge.
       updateAutomationState(folderPath, preMismatch.patch);
       throw new Error(preMismatch.res.errorMessage);
+    }
+    if (singleLot) {
+      const error = singleLotCheck?.error
+        ? `Un seul lot trouvé pour ${resolvedRef} — vérification colis/poids en Préapurement DS impossible (${singleLotCheck.error.message}). Relancez.`
+        : BADRLotLookup.singleLotMessage(resolvedRef, singleLotCheck?.res);
+      updateAutomationState(folderPath, { phase: "error", error });
+      sendLog("warn", "BADR", `"${id}" — ${error}`);
+      sendProgress(id, "error", { error });
+      return { success: false, error, reason: "partiel_single_lot" };
     }
 
     // ── Run DUM declaration

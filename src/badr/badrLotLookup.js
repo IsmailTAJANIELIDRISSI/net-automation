@@ -86,8 +86,22 @@ class BADRLotLookup {
     return "single_lot";
   }
 
-  static singleLotMessage(ref) {
-    return `Un seul lot trouvé pour ${ref} sur les 14 derniers jours — cette LTA est une DS combinée, pas une LTA partielle. Décochez « Partiel » et relancez.`;
+  /**
+   * Shown only AFTER the pré-contrôle: the single lot already holds every colis
+   * of the manifest (otherwise the run waits for the next vol instead).
+   * `check` = the Préapurement DS result (totals), optional.
+   */
+  static singleLotMessage(ref, check = null) {
+    const n = (v) => (Number.isFinite(v) ? v : null);
+    const nbr = n(check?.totalNbr);
+    const exp = n(check?.expectedNbr);
+    const detail =
+      nbr !== null && exp !== null ? ` (colis du lot ${nbr} = manifeste ${exp})` : "";
+    const poids =
+      check?.kind === "poids" && n(check?.totalPoids) !== null
+        ? ` Attention : poids du lot ${check.totalPoids} kg ≠ manifeste ${check.expectedPoids} kg.`
+        : "";
+    return `Un seul lot trouvé pour ${ref} et il couvre tout le manifeste${detail} — cette LTA est une DS combinée, pas une LTA partielle. Décochez « Partiel » et relancez.${poids}`;
   }
 
   /**

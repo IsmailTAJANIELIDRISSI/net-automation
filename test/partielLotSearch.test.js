@@ -67,6 +67,19 @@ test("scenario 3: partiel, one lot over both weeks → stop as DS combinée", ()
   assert.match(msg, /DS combinée, pas une LTA partielle/);
 });
 
+test("single lot: DS combinée message only states what the pré-contrôle saw", () => {
+  const ok = BADRLotLookup.singleLotMessage("72-73788746", {
+    mismatch: false, totalNbr: 12, expectedNbr: 12, totalPoids: 250, expectedPoids: 250,
+  });
+  assert.match(ok, /colis du lot 12 = manifeste 12/);
+  assert.match(ok, /DS combinée, pas une LTA partielle/);
+  assert.doesNotMatch(ok, /14 derniers jours/);
+  const heavy = BADRLotLookup.singleLotMessage("72-73788746", {
+    mismatch: true, kind: "poids", totalNbr: 12, expectedNbr: 12, totalPoids: 240, expectedPoids: 250,
+  });
+  assert.match(heavy, /poids du lot 240 kg ≠ manifeste 250 kg/);
+});
+
 test("scenario 4: non-partiel keeps its search periods", () => {
   const now = day(26, 11, 2026);
   assert.deepEqual(BADRLotLookup.searchWindows({ now }), [
