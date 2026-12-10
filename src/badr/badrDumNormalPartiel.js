@@ -897,7 +897,7 @@ class BADRDumNormalPartiel {
       totalPoids,
       totalNbr,
     });
-    return { mismatch: false, actualPoids: totalPoids, poidsAdjusted };
+    return { mismatch: false, actualPoids: totalPoids, poidsAdjusted, ...totals };
   }
 
   // Screenshot the préapurement lots section to the LTA folder

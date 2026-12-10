@@ -10,6 +10,7 @@ _Format: `## YYYY-MM-DD — <title>`_
 **Problem:** on partiel LTAs the operator sometimes launched without checking Valeur totale + devise or Valeur fret MAWB + devise MAWB. MAWB extraction can misread them (e.g. MYR).
 
 **Change:**
+
 - `AcheminementCard.jsx`: on partiel cards there is a small icon-only ✓ button next to Valeur totale (currency + amount) and next to Devise MAWB (fret + devise). "Lancer" stays disabled, with "⚠ À confirmer (✓) : …", until both are green. The séquence hint text was removed to save space.
 - `requiredFields.js`: `getPartielUnconfirmed`. A ✓ stores a snapshot such as `MAD|266766.85`, so changing the amount or currency (by hand, re-scan or Rescan MAWB) un-confirms it automatically. Non-partiel cards need no confirmation.
 - `App.jsx`: "Tout lancer" skips unconfirmed partiels and logs why. The refresh merge keeps the snapshots.
@@ -18,11 +19,26 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 **Files changed:** `src/ui/components/AcheminementCard.jsx`, `src/ui/requiredFields.js`, `src/ui/App.jsx`, `electron/main.js`, `package.json`, `test/partielConfirm.test.mjs`
 
+## 2026-12-10 — Partiel: one lot is judged by colis/poids, not by the lot count
+
+**Problem:** LTA 72-73788746, a real partiel, stopped with "Un seul lot trouvé … cette LTA est une DS combinée" because its 2nd vol was not in BADR yet. Since 2026-11-26, one lot over the 2 weeks meant "DS combinée" without any check. That was the trade-off noted then.
+
+**Change:**
+
+- `electron/main.js` `runPartielDumFlow`: a single lot now goes through the same pré-contrôle (Préapurement DS) as 2+ lots.
+  - Lot colis < manifest → `partiel_waiting_lots` "En attente du 2ème vol", with the same email, screenshot and badge as Step 5.
+  - Lot colis = manifest → stop with the DS combinée message, which now shows the colis it compared (and a weight gap if any).
+  - Pré-contrôle failed → stop "vérification impossible, relancez". A one-lot DUM Normale is never built on a guess.
+- `badrLotLookup.js` `singleLotMessage(ref, check)` takes the pré-contrôle totals. `badrDumNormalPartiel.js` `_step5_preapurement` also returns the totals when OK.
+
+**Files changed:** `electron/main.js`, `src/badr/badrLotLookup.js`, `src/badr/badrDumNormalPartiel.js`, `test/partielLotSearch.test.js`
+
 ## 2026-12-09 — DS Combinée email + PDF carry the DS série from Portnet
 
 **Problem:** once Portnet accepts the DS Combinée, the Consultation row's "Référence DS" (e.g. `30100020260008511X`) holds the DS série `0008511X`. It is empty until acceptance. The email and the PDF only showed the LTA.
 
 **Change:**
+
 - `badrDsCombineFinalize.js`: new static `formatDsSerie(serie, cle)` turns the stored `badrRef` (`8511X`) back into `0008511X` (série padded to 7 digits + clé), and `pdfFileName(...)` builds the name. The PDF is now `DS_1er_acheminement_entree_marchandise_607-57113755_0008511X.pdf`.
 - `electron/main.js` `finalizeAcceptedOnBadr`: the subject is `1er acheminement DS Combinée LTA N° 607-57113755 - 0008511X` and the body adds `Réf. DS série : 0008511X`. Every finalize path (first try, retries, resume) goes through here. If the série can't be formatted, the old subject, body and name are kept.
 - Tests: `test/dsSerie.test.js`.
@@ -34,6 +50,7 @@ _Format: `## YYYY-MM-DD — <title>`_
 **Problem:** a partiel run opened a throw-away declaration for the pré-contrôle (Préapurement DS + colis/poids check). It then went back to Accueil, opened a second declaration and registered the same lots in Préapurement DS again. In both flows the documents were annexed in the middle of the declaration: in BADR partiel before Demandes/Articles, and in Portnet DS Combinée before Demandes diverses.
 
 **Change:**
+
 - `badrDumNormalPartiel.js` `run(ach, conn, updateState, { precheck })`: a successful pré-contrôle result means its declaration is still open with the lots registered. The run skips Step 1, opens the Entête tab (`_openEnteteTab`) and fills Entête → Transport → Caution. It skips the lot registration of Step 5 but still saves. A ≤ 1 kg rounding (`_applyPoidsCorrection`, the old inline code) goes straight into Entête. Without a precheck the flow is unchanged.
 - New BADR partiel order: Entête → Transport → Caution → Préapurement → Demandes → Articles → **Documents** → Print. The phase order in `_isDone` follows. `main.js` always resets the phase to `partiel_lots_found` before a run, so old saved phases can't skip a step.
 - `electron/main.js` `runPartielDumFlow`: it goes back to Accueil after the pré-contrôle only on a mismatch or a failed check, which then runs the full flow as before. The kept precheck is passed only to retry attempt 1: a BADR session error goes to Accueil, which closes the declaration, so attempt 2+ use the full Step 5.
@@ -49,6 +66,7 @@ _Format: `## YYYY-MM-DD — <title>`_
 **Problem:** for a partiel LTA the lot search covered only today-6 → today (e.g. 20/11–26/11). It stops at the first window that returns anything, so with one lot found it never looked further back, and the run said "en attente du 2ème vol" while the 2nd lot existed on 18/11.
 
 **Change:**
+
 - `badrLotLookup.js`: `searchLot(ref, { partiel: true })` searches both weeks (today-6 → today, then today-13 → today-6) and combines the lots, without counting twice a lot seen in both. Non-partiel is unchanged: it stops at the first week that finds a lot. New static helpers `searchWindows`, `mergeLots`, `classifyPartielResult` and `singleLotMessage`. `computeDateRange` is now static and takes `now`, so it can be tested.
 - **Fix after the first live run:** the first version searched one 14-day period, and BADR refused it with "E2800009 - La période ne doit pas excéder [7] jours". No count ever appeared, so the run failed after a 30 s timeout. Every search is now at most 7 days. A visible BADR error banner after Valider now fails right away with BADR's own message instead of timing out.
 - `electron/main.js` `runPartielDumFlow`: 2+ lots → continue as before (the pré-contrôle still checks colis/poids against the manifest). One lot over the 14 days → stop with an error: "cette LTA est une DS combinée, pas une LTA partielle. Décochez « Partiel » et relancez." No lot → waiting_manifest, unchanged.
@@ -66,6 +84,7 @@ _Format: `## YYYY-MM-DD — <title>`_
 **Problem:** the card had a single "Séquence (optionnel)" input, used only by the DS Combinée flow. For a partiel LTA (several vols) the operator sometimes already knows every séquence, but there was nowhere to enter them, and `runPartielDumFlow` always searched BADR.
 
 **Change:**
+
 - `AcheminementCard.jsx`: partiel cards show a "Nombre de lots" select (2–5) and that many séquence inputs, stored as `partielSequences` (array). Non-partiel cards keep the single field. Lieu de chargement stays one field shared by all vols, labelled "requis" once séquences are typed. Lots found in BADR are still shown read-only below.
 - `electron/main.js` `runPartielDumFlow`: all séquences filled → partiels built from them (`serie`, `clé`, shared `lieu`, `ref` = LTA ref) and the BADR lot search is skipped; all empty → BADR search as before. Some empty, a bad format (must be number + clé, e.g. `15403 R`) or no lieu → clear error, nothing done. The existing pré-contrôle still checks the lots' summed colis/poids against the manifest, so a wrong séquence or a missing vol is caught before the declaration is filled.
 - `partielSequences` added to `SAVED_FIELDS`, the scan, and the refresh merge in `App.jsx`.
@@ -115,7 +134,7 @@ User-reported bug: in the partiel DUM flow's Step 5 (Préapurement DS), on slow 
 
 **Also applied to DS Combinée** (`src/badr/badrPreapurement.js` `_fillPreapurementAndRead`), which had the exact same shape of bug (plain `.fill()` with no verification, no error-banner check after OK) even though the user hadn't observed it there yet — same `_fillAndVerify`/`_checkBadrError`/retry-the-lot pattern, adapted to its single-lot (non-loop) structure.
 
-**Follow-up same day:** a live run still hit `E13532: Type DS: Information obligatoire, non communiquée!` — the Bureau/Régime/etc. fields above were covered by `_fillAndVerify`, but the Type DS *selectonemenu* (PrimeFaces dropdown, not a plain input) was still a single unguarded `isVisible().catch(() => false)` + click + click, with no wait and no check that the selection actually landed. Added `_selectTypeDs(iframe, label)` in both files: waits for the trigger (retried), opens the dropdown, clicks "DS(01)", then reads the container's text back to confirm it actually shows "DS(01)" before returning — retried up to 3× like the other fields, and wired into the same per-lot retry loop (a failed Type DS selection now retries the whole lot instead of clicking OK with it unset).
+**Follow-up same day:** a live run still hit `E13532: Type DS: Information obligatoire, non communiquée!` — the Bureau/Régime/etc. fields above were covered by `_fillAndVerify`, but the Type DS _selectonemenu_ (PrimeFaces dropdown, not a plain input) was still a single unguarded `isVisible().catch(() => false)` + click + click, with no wait and no check that the selection actually landed. Added `_selectTypeDs(iframe, label)` in both files: waits for the trigger (retried), opens the dropdown, clicks "DS(01)", then reads the container's text back to confirm it actually shows "DS(01)" before returning — retried up to 3× like the other fields, and wired into the same per-lot retry loop (a failed Type DS selection now retries the whole lot instead of clicking OK with it unset).
 
 ---
 
@@ -123,7 +142,7 @@ User-reported bug: in the partiel DUM flow's Step 5 (Préapurement DS), on slow 
 
 Found immediately via the new source-logging below: the log showed `[ExchangeRate] ... (source: BAM officiel...)` with **no** `(source: BADR — champ affiché à l'écran)` line — meaning `_getUsdMadRate()` was ALWAYS falling through to the live fetch, never BADR's own rate, contradicting the requirement that the taux MUST come from BADR.
 
-**Root cause:** BADR renders `#mainTab:form0:id_tauxChange` as `": 9.75440"` (leading colon + space, confirmed from the live DOM). The code did `parseFloat(tauxText)` directly — `parseFloat(": 9.75440")` is `NaN` (a string can't start with `:` and parse as a number) — so `tauxNum > 0` was always `false`, and it silently fell through to `fetchMADRate("USD")` on every single run. The two rates only *looked* consistent in the log because BAM's rate happened to match BADR's that day — this would silently diverge on a day they don't.
+**Root cause:** BADR renders `#mainTab:form0:id_tauxChange` as `": 9.75440"` (leading colon + space, confirmed from the live DOM). The code did `parseFloat(tauxText)` directly — `parseFloat(": 9.75440")` is `NaN` (a string can't start with `:` and parse as a number) — so `tauxNum > 0` was always `false`, and it silently fell through to `fetchMADRate("USD")` on every single run. The two rates only _looked_ consistent in the log because BAM's rate happened to match BADR's that day — this would silently diverge on a day they don't.
 
 **Fix (`src/badr/badrDumNormalPartiel.js` `_getUsdMadRate`):** strip everything before the first digit (`/^[^0-9-]*/`) before parsing, so `": 9.75440"` → `9.75440` correctly. Verified against the exact BADR text, a comma-decimal variant, and the empty/unreadable case (still correctly falls through to fetch).
 
@@ -150,6 +169,7 @@ Verified live: `fetchMADRate("USD")` → `Taux USD→MAD: 9.7544 (source: BAM of
 Follow-up to the same-day "Ajouter au traitement silently did nothing" fix (below) — the log from that fix working (`forceManifestRecheck`) also showed a SEPARATE problem: after `MAX_MANIFEST_CHECKS = 3` checks, both the monitor (`retryWaitingManifest`) and the idle background watcher (`manifestWatchTick`) dropped the LTA entirely — `"manifeste toujours absent après N vérifications — arrêt du suivi"` — even while OTHER LTAs in the same batch were still being actively polled for "Acceptée" on Portnet. From then on nothing re-checked it automatically; it needed a fresh manual relaunch.
 
 **Fix — never give up (`electron/main.js`):**
+
 - Removed the `manifestCheckCount >= MAX_MANIFEST_CHECKS` drop from `retryWaitingManifest()` (monitor) and `manifestWatchTick()` (idle watcher). A waiting-manifest LTA is now re-checked every `MANIFEST_CHECK_INTERVAL_MS` (1 h) for as long as the app runs — never auto-dropped (only removed when it actually progresses, is deleted, or the folder is gone). Removed the now-unused `MAX_MANIFEST_CHECKS` constant.
 - `MANIFEST_ONLY_MAX_CYCLES` (the monitor's own idle-loop lifetime cap, previously derived from `MAX_MANIFEST_CHECKS` ≈ 3 h) is now a flat, generous crash-safety backstop (~30 days of 1-min cycles) that should never fire in normal use — not a deliberate give-up point.
 
@@ -176,6 +196,7 @@ Follow-up to the same-day "Ajouter au traitement silently did nothing" fix (belo
 **Root cause:** `waitForEvent("download")` on the two BADR popups (`popup`, `detailPopup` in `badrDsCombineFinalize.js`) never got `config.timeout` (120 s) applied — a popup opened via `window.open` is a fresh Playwright Page that does NOT inherit `setDefaultTimeout` from `this.page` (only the original BADR page had it set, in `badrConnection.js`). So the download wait silently used Playwright's built-in 30 s default, which a slow BADR server-side PDF render (or an occasional swallowed click) can exceed — not a network/connection problem.
 
 **Fix (`src/badr/badrDsCombineFinalize.js`):**
+
 - `popup.setDefaultTimeout(config.timeout)` / `detailPopup.setDefaultTimeout(config.timeout)` right after each popup is created (3 sites, incl. `printRegisteredDumByRef`'s popup).
 - The "Imprimer autorisation entrée marchandise" click + download wait is now retried up to 3× with a 90 s timeout per attempt (re-clicking is safe — no declaration state changes).
 
@@ -204,6 +225,7 @@ Not yet run against live BADR — the timeout/retry fix directly targets the exa
 **Gap:** the manifest wait/re-check + BADR keepalive only existed inside the batch monitor, which only starts in a batch that opened a Portnet session (≥ 1 non-partiel LTA). A partiel-only batch, a single "Lancer", or an LTA added mid-run was parked at "En attente manifeste" with no re-check and no session refresh (BADR expires after ~15 min). Portnet was never refreshed during the manifest-only wait either (only polling touched it).
 
 **Fix (`electron/main.js`):**
+
 - **Background watcher.** Any LTA that ends `waiting_manifest` (both `prepareLotAndWeightCheck` and `runPartielDumFlow`) is registered via `registerManifestWatch`. A 45 s timer (`manifestWatchTick`) runs only while such LTAs exist AND the app is idle (`appBusy === 0`, no `batchRunning`/`monitorActive`): it (1) refreshes BADR (`badrKeepAliveOnce` — real reload + back to Accueil), (2) refreshes Portnet every 5 min (`portnetKeepAliveIfDue`, only if a session already exists and a non-partiel LTA is waiting — never opens one, so no surprise CAPTCHA), (3) re-runs each LTA once `MANIFEST_CHECK_INTERVAL_MS` (1 h) has elapsed — `runPartielDumFlow` or the full `runAutomationTask` — using the registered snapshot merged with the latest saved (operator-edited) fields. Stops per LTA when it progresses, its folder is deleted, or `MAX_MANIFEST_CHECKS` is reached.
 - **Busy accounting.** `automation:run`, `automation:run-all` and `automation:declare-scelles-partiel` are wrapped in `withBusy`, so the watcher never reloads BADR mid-declaration. While the watcher's own re-check is in flight (`watcherRunning`) a new Lancer / Tout lancer / Déclarer scellés is refused with "re-vérification automatique en cours — réessayez" (the signature card is restored to its panel); if that re-check has already reached the monitor phase, launches queue into it as usual.
 - **Monitor.** Its inline BADR keepalive now uses the shared `badrKeepAliveOnce`, and its manifest-only wait now also refreshes Portnet.
@@ -282,7 +304,7 @@ New `ai-docs/PREAPUREMENT-FLOW.md` (docs only, no code change): how `badrPreapur
 
 ---
 
-## 2026-09-10 — Signed DUM PDF filename → DS_<ordinal>_DUM_NORMAL_SIGNE_<serie><cle>
+## 2026-09-10 — Signed DUM PDF filename → DS*<ordinal>\_DUM_NORMAL_SIGNE*<serie><cle>
 
 The emailed signed-DUM PDF was named from the raw folder (`3EME 13460929-13460930-DUM-NORMAL-SIGNE-4885P.pdf`). Now it's `DS_3eme_acheminement_DUM_NORMAL_SIGNE_4885P.pdf`.
 
@@ -315,7 +337,7 @@ Follow-up to the 2026-08-28 colis-mismatch logic: the "weight also differs" thre
 
 ## 2026-09-09 — Relaunching a "waiting 2nd vol" partiel now actually re-checks BADR
 
-Clicking "Lancer" on a `partiel_waiting_lots` LTA logged *"en attente du 2ème vol — rien à faire"* and did nothing — it could only be relaunched by toggling the Partiel checkbox off/on. Cause: an early-return guard at the top of `runPartielDumFlow` bailed whenever the checkpoint was `partiel_waiting_lots`, so it never re-ran the lot lookup.
+Clicking "Lancer" on a `partiel_waiting_lots` LTA logged _"en attente du 2ème vol — rien à faire"_ and did nothing — it could only be relaunched by toggling the Partiel checkbox off/on. Cause: an early-return guard at the top of `runPartielDumFlow` bailed whenever the checkpoint was `partiel_waiting_lots`, so it never re-ran the lot lookup.
 
 - `electron/main.js`: removed that guard — an explicit relaunch now re-does the lot lookup (proceeds if both vols are in BADR, else re-sets `partiel_waiting_lots`). Also removed `partiel_waiting_lots` from `noSessionPhases` so the batch opens BADR to re-check.
 - `src/ui/App.jsx`: removed `partiel_waiting_lots` from `NON_LAUNCHABLE_PHASES` (and its skip reason) so **Tout lancer** also re-checks it, not just the per-card Lancer.
@@ -359,12 +381,13 @@ Only the done / "en cours validation" mails carried the acheminement ordinal (vi
 ## 2026-08-28 — Colis mismatch: use weight to tell "partiel LTA" from a data error + screenshot the lot panel
 
 **Behavior change (`electron/main.js`, DS Combinée pré-apurement):** when BADR's `Nbre contenant` differs from the LTA, the app now checks the weight too:
-- **Colis differ AND poids differ (> 20 kg)** → the shipment is split across flights → **partiel LTA, not DS Combinée**. Sets `partiel_skip`, emails *"LTA partielle (à traiter en Partiel, pas en DS Combinée)"* with both colis and poids.
-- **Colis differ but poids matches** → genuine colis mismatch → the existing *"Le poids trouvé dans le système BADR est différent…"* / "rectifier le nombre de colis" email (subject unchanged).
+
+- **Colis differ AND poids differ (> 20 kg)** → the shipment is split across flights → **partiel LTA, not DS Combinée**. Sets `partiel_skip`, emails _"LTA partielle (à traiter en Partiel, pas en DS Combinée)"_ with both colis and poids.
+- **Colis differ but poids matches** → genuine colis mismatch → the existing _"Le poids trouvé dans le système BADR est différent…"_ / "rectifier le nombre de colis" email (subject unchanged).
 
 Previously any colis mismatch sent the single "rectify colis" mail regardless of weight.
 
-**Screenshot (`captureBadrPreapShot`):** now scrolls the **"Lot de dédouanement"** panel (`#mainTab:form3:declarationExistante` — Mode de transport / Poids brut / Nbre contenant / Tare) into view inside the iframe and captures *that panel* directly, so the attached image shows the poids + colis. Falls back to the iframe element, then full page.
+**Screenshot (`captureBadrPreapShot`):** now scrolls the **"Lot de dédouanement"** panel (`#mainTab:form3:declarationExistante` — Mode de transport / Poids brut / Nbre contenant / Tare) into view inside the iframe and captures _that panel_ directly, so the attached image shows the poids + colis. Falls back to the iframe element, then full page.
 
 **Files changed:** `electron/main.js`
 
@@ -375,6 +398,7 @@ Previously any colis mismatch sent the single "rectify colis" mail regardless of
 Editing a partiel LTA's shipper (to correct a bad extraction) snapped back to the extracted name mid-typing: `acheminement:save` re-ran MAWB extraction whenever it saw an **empty** shipper on a partiel LTA — which happens the moment you clear the field to retype — and `handleChange`'s `.then()` overwrote your input with the result.
 
 **Fix:** the save now carries **which field changed** (`changedKey`), and extraction runs only when the **partiel checkbox itself** was toggled (`changedKey === "partiel"`, or `undefined` for legacy callers) — never on a `shipperName` (or any other field) edit.
+
 - `electron/preload.js`: `saveAcheminement(folderPath, data, changedKey)`.
 - `electron/main.js` (`acheminement:save`): gate the auto-extract on `changedKey`.
 - `src/ui/App.jsx`: `handleChange` passes `key`; the status-event persist passes `"sequenceNumber"` so it never re-extracts.
@@ -390,6 +414,7 @@ Wrong shipper on several LTAs: the real shipper `SHENZHEN SHENGSILI TRADING CO.,
 **Cause:** after dropping generic words, the only "distinctive" fragment of `STG INTERNATIONAL LOGISTICS (SHENZHEN)` was the **city** `SHENZHEN` (inside `()`). The code stripped `()` from the candidate but not from the known-company name, so `SHENZHEN` matched any SHENZHEN-based shipper.
 
 **Fix (`src/utils/mawbShipperExtract.js`):**
+
 - `matchAgainstKnown`: strip parenthesized city/location from the known name too before extracting fragments; the all-generic fallback now requires strict containment of the stripped name.
 - Added city/region names (SHENZHEN, GUANGZHOU, SHANGHAI, …) + `BRANCH` to `GENERIC_LOGISTICS_WORDS` so a city never discriminates.
 - Verified: the SHENGSILI candidate no longer false-matches STG (→ falls to Gemini); a real `STG INTERNATIONAL LOGISTICS (SHENZHEN)CO., LTD` still matches (strict); `FIXLINK`-type distinctive matches still work.
@@ -417,6 +442,7 @@ Two problems on the partiel "Signature manuelle requise" panel: the signed-serie
 **Bug:** while a batch runs and the operator adds another LTA folder, the watcher fires an automatic re-scan. That re-ran the MAWB extraction (the condition `mawbNbrPieces == null || mawbGrossWeight == null` fires whenever Vision didn't return pieces/weight) and **overwrote the operator's verified `shipperName` / `mawbCurrency` / `fretValue`** in `acheminement.json`.
 
 **Fix — extract once, re-extract only on explicit request:**
+
 - `electron/main.js` (`scanSingleAcheminement`): new persisted `mawbExtracted` flag. Extraction runs only when `!mawbExtracted` (set true after any attempt, incl. no-data). So auto re-scans of existing folders **never re-extract** → verified fields are safe; new folders still extract on first scan → still appear. The extraction patch also now guards every auto-filled field with `!userEdited(...)`. Added `mawbExtracted` to `SAVED_FIELDS` + scan output; partiel-toggle extraction sets it too.
 - New IPC `acheminement:rescan-mawb` (+ `preload.rescanMawb`): the ONLY re-extraction path — clears `mawbExtracted` and drops the edit-locks on `shipperName`/`mawbCurrency`/`fretValue`, then re-scans that one folder and returns it.
 - `src/ui/App.jsx` `handleRescanMawb` + `src/ui/components/AcheminementCard.jsx`: partiel cards get a **"↻ Rescan"** button next to "Lancer" (skeleton while running) that forces a fresh MAWB extraction on demand.
@@ -464,7 +490,7 @@ Documented the flow after the operator signs the DUM manually and enters the sig
 
 ## 2026-08-19 — Partiel upload: wait for the blockUI spinner to actually clear
 
-**Bug:** on a slow BADR, a FACTURE upload failed with *"Upload of FACTURE did not appear in the document list"* even though the "Traitement en cours…" spinner was still visible.
+**Bug:** on a slow BADR, a FACTURE upload failed with _"Upload of FACTURE did not appear in the document list"_ even though the "Traitement en cours…" spinner was still visible.
 
 **Root cause** (`src/badr/badrDumNormalPartiel.js` `_uploadOne`): the wait was `iframe.locator(".ui-blockui-content").first().waitFor({state:"hidden", timeout:45000})`. BADR has several `.ui-blockui-content` nodes; `.first()` matched an already-hidden one and returned instantly, so the row-check ran while the real spinner was still processing → false failure.
 
@@ -492,7 +518,7 @@ New MAWB field **`issuingAgent`** = the "Issuing Carrier's Agent Name and City" 
 
 - `src/utils/mawbShipperExtract.js`: `ALIEXPRESS_AGENT_MARKERS` + `detectAliExpressAgent()`. The Vision supplement (`supplementCurrencyFretViaVision`, runs for every text MAWB) now also reads `issuing_agent`. `extractMawbMeta` returns `issuingAgent` + `aliexpress`/`aliexpressAgent`, **detecting AE from the agent field only** (raw-text scan kept solely as a fallback when the agent field is unreadable). **Add markers to that array.**
 - `electron/main.js`: both extraction sites persist `issuingAgent` + `isAliExpress` + `aliexpressAgent` (added to `SAVED_FIELDS` and scan output) and log a warning; runs for all LTAs with a MAWB.
-- `src/ui/components/AcheminementCard.jsx`: AE cards get an orange **ring**, an **"AE"** pill by the name, and a bold banner naming the agent — *"⚠️ AE — ALIEXPRESS détecté. Vérifiez impérativement la valeur totale…"*.
+- `src/ui/components/AcheminementCard.jsx`: AE cards get an orange **ring**, an **"AE"** pill by the name, and a bold banner naming the agent — _"⚠️ AE — ALIEXPRESS détecté. Vérifiez impérativement la valeur totale…"_.
 
 Limitation: relies on Gemini Vision reading the agent box; if Vision is unavailable it falls back to a raw-text marker scan.
 
@@ -505,6 +531,7 @@ Limitation: relies on Gemini Vision reading the agent box; if Vision is unavaila
 **Bug (Portnet penalty risk):** an LTA added live had manifest currency **USD** (correctly extracted + logged), yet the card and `acheminement.json` kept `currency: "MAD"` — the default. Submitting the wrong devise to Portnet risks penalties.
 
 **Root cause — the same "stale value shadows fresh extraction" in 3 layers:**
+
 1. Scan build (`pickSavedOrExtracted`) — extracted wins → returned USD ✓ (fine).
 2. UI re-scan merge (`preferNonEmptyPrev`, `handleRefresh`) — kept the non-empty prior `MAD`, discarding the fresh USD ✗.
 3. Backend launch (`currencyMerged`) — preferred `acheminement.currency` (MAD) over freshly re-extracted `manifestPdfMetrics.currency` (USD) ✗.
@@ -512,6 +539,7 @@ Limitation: relies on Gemini Vision reading the agent box; if Vision is unavaila
 The first live scan (PDF still parsing) produced `MAD`; once it became the "previous" UI value / persisted default, every later corrected scan was shadowed.
 
 **Fix — manifest PDF is source of truth; only an explicit operator edit overrides it.** Added lightweight edit-tracking (`_editedFields`, persisted):
+
 - `App.jsx handleChange`: records the edited key into `_editedFields`.
 - `App.jsx handleRefresh`: fresh scan value wins per field unless it's in `_editedFields`; voids `valueRangeAck` if currency/value actually changed. Removed `preferNonEmptyPrev`.
 - `main.js` scan build: honors `_editedFields` for currency/total; passes `_editedFields` + `valueRangeAck` through so they survive scans/restarts.
@@ -528,6 +556,7 @@ Existing broken `acheminement.json` self-heals on the next scan/launch (empty `_
 **Problem:** after making "Pas encore manifest" retryable (2026-07-22), the monitor re-checked BADR every ~1 min, and `badrLotLookup._sendNoResultEmail` fired on every empty result → an email a minute when the only LTA had no manifest yet.
 
 **Fix — idempotent, persisted throttle (`electron/main.js` + `src/badr/badrLotLookup.js`):**
+
 - `searchLot(ref, { emailOnEmpty })` — new option threaded into `_parseResults`'s `sendNoResultEmail`. Callers pass `emailOnEmpty: !checkpoint.manifestNotified`, so the "Pas encore manifest" email is sent **once**, not on retries.
 - Both `isEmpty` sites persist on the checkpoint: `manifestCheckCount` (+1), `manifestLastCheckAt` (now), `manifestNotified` (true).
 - `manifestCheckThrottled(checkpoint)` → true if `< 15 min` since `manifestLastCheckAt`. `MANIFEST_CHECK_INTERVAL_MS = 15 min`, `MAX_MANIFEST_CHECKS = 3`.
@@ -545,6 +574,7 @@ Net: at most one BADR check + one email per 15 min per LTA, across restarts; ~3 
 **Problem:** when BADR lot lookup found no manifest yet, the LTA was set to `phase: "error"` and abandoned — it blocked nothing else, but it was never retried (even on restart, because `computeLaunchable` excludes `error`). The operator wanted: process the LTAs whose manifest IS ready, and meanwhile keep re-checking the manifest-less ones until their manifest appears.
 
 **Fix:**
+
 - Both lot-lookup `isEmpty` sites (`prepareLotAndWeightCheck` + `runPartielDumFlow`) now set `phase: "waiting_manifest"` (error cleared), `sendProgress(id, "waiting-manifest")`, and return `{ success: false, waitingManifest: true }` — **not** an error. Since `waiting_manifest` isn't in the UI's non-launchable set, a re-run re-attempts it.
 - `runAllAutomationTasks` collects the batch's waiting-manifest LTAs and passes them to `monitorPendingPortnetRequests(toProcess, portnetPage, waitingManifest)`.
 - The monitor loops while `pending.size > 0 || manifestRetry.length > 0`. Each poll cycle (badrBusy-guarded, alongside the injection drain) `retryWaitingManifest()` re-runs the lot lookup+submit for each: manifest ready → submitted on the live sessions and added to the polling set; still empty → kept for next cycle. When only waiting-manifest LTAs remain (nothing to poll), it waits ~1 min and re-checks, bounded by `maxAttempts` (240 ≈ 4 h) so the batch can't hang forever — leftovers stay `waiting_manifest` (re-launchable), never error.
