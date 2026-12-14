@@ -95,22 +95,35 @@ export default function AcheminementCard({
   // the operator double-checks the declared value before launching.
   const isAliExpress = !!ach.isAliExpress;
 
-  // Partiel LTAs with 2+ lots: BADR returns one série per part. Show them all
-  // (read-only) instead of the single "Séquence" input. Lieu de chargement stays
-  // single (same for every part).
+  // Partiel: one séquence per vol, in the "Vol 1 … Vol N" inputs.
+  //  - Typed by the operator (partielSequences): all filled → used as-is (no
+  //    BADR lot search); all empty → the app searches BADR.
+  //  - Found by the BADR lot search (ach.partiels): SHOWN in the same Vol inputs
+  //    (green "BADR" tag) but not saved as typed — so every launch still searches
+  //    BADR and can find a later vol. Editing any Vol input (or the count) takes
+  //    over: the shown values become typed séquences.
   const partiels = Array.isArray(ach.partiels) ? ach.partiels : [];
-  const showPartielSeries = ach.partiel && partiels.length > 0;
-
-  // Partiel: the operator may already know one séquence per vol. All filled →
-  // used as-is (no BADR lot search); all empty → the app searches BADR.
+  const foundSeqs = ach.partiel
+    ? partiels.map((p) =>
+        `${String(parseInt(p?.serie, 10) || p?.serie || "")}${p?.cle ? " " + p.cle : ""}`.trim(),
+      )
+    : [];
   const manualSeqs = Array.isArray(ach.partielSequences)
     ? ach.partielSequences
     : [];
-  const lotCount = Math.min(5, Math.max(2, manualSeqs.length || 2));
-  const seqs = Array.from({ length: lotCount }, (_, i) => manualSeqs[i] ?? "");
-  const hasManualSeqs = ach.partiel && seqs.some((s) => String(s).trim());
+  const typedAny = manualSeqs.some((s) => String(s ?? "").trim());
+  const maxLots = Math.max(5, foundSeqs.length);
+  const lotCount = Math.min(
+    maxLots,
+    Math.max(2, typedAny ? manualSeqs.length : foundSeqs.length || manualSeqs.length),
+  );
+  const shownSeq = (i) =>
+    typedAny ? manualSeqs[i] ?? "" : foundSeqs[i] ?? manualSeqs[i] ?? "";
+  const isFoundSeq = (i) => !typedAny && !!foundSeqs[i];
+  const seqs = Array.from({ length: lotCount }, (_, i) => shownSeq(i));
+  const hasManualSeqs = ach.partiel && typedAny;
   const setLotCount = (n) =>
-    onChange(id, "partielSequences", Array.from({ length: n }, (_, i) => seqs[i] ?? ""));
+    onChange(id, "partielSequences", Array.from({ length: n }, (_, i) => shownSeq(i)));
   const setSeq = (i, v) =>
     onChange(id, "partielSequences", seqs.map((s, j) => (j === i ? v : s)));
   const inputClass = `bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-sm
@@ -294,7 +307,7 @@ export default function AcheminementCard({
                   onChange={(e) => setLotCount(Number(e.target.value))}
                   className={`${inputClass} py-1`}
                 >
-                  {[2, 3, 4, 5].map((n) => (
+                  {Array.from({ length: maxLots - 1 }, (_, k) => k + 2).map((n) => (
                     <option key={n} value={n}>
                       {n}
                     </option>
@@ -313,8 +326,16 @@ export default function AcheminementCard({
                   placeholder="ex: 15403 R"
                   disabled={isRunning || isDone}
                   onChange={(e) => setSeq(i, e.target.value)}
-                  className={`flex-1 ${inputClass}`}
+                  title={isFoundSeq(i) ? "Séquence trouvée dans BADR" : undefined}
+                  className={`flex-1 min-w-0 ${inputClass} ${
+                    isFoundSeq(i) ? "font-mono text-emerald-300 border-emerald-700/60" : ""
+                  }`}
                 />
+                {isFoundSeq(i) && (
+                  <span className="text-[10px] font-semibold text-emerald-400 flex-shrink-0">
+                    BADR
+                  </span>
+                )}
               </div>
             ))}
             <p className="text-[11px] text-slate-500 leading-snug">
@@ -323,37 +344,11 @@ export default function AcheminementCard({
             </p>
           </div>
         )}
-        {showPartielSeries && (
-          // Partiel: one série per part, found in BADR (read-only).
-          <div className="col-span-2 flex flex-col gap-1">
-            <label className="text-xs text-slate-400 font-medium">
-              Séquences trouvées dans BADR ({partiels.length}{" "}
-              {partiels.length > 1 ? "parts" : "part"})
-            </label>
-            <div className="flex flex-col gap-1.5">
-              {partiels.map((p, i) => (
-                <div key={i} className="flex items-center gap-2">
-                  <span className="text-[11px] text-slate-500 w-12 flex-shrink-0">
-                    Part {i + 1}
-                  </span>
-                  <input
-                    type="text"
-                    readOnly
-                    value={`${p?.serie ?? ""}${p?.cle ? " " + p.cle : ""}`.trim()}
-                    title="Série trouvée dans BADR"
-                    className="flex-1 bg-slate-900/70 border border-slate-700 rounded px-2.5 py-1.5
-                               text-sm text-slate-200 font-mono cursor-default select-all"
-                  />
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
         {!ach.partiel &&
           field("sequenceNumber", "Séquence (optionnel)", "ex: 3447 U")}
         {field(
           "lieuChargement",
-          hasManualSeqs
+          hasManualSeqs && !partiels.some((p) => p?.lieu)
             ? "Lieu de chargement (requis, commun à tous les vols)"
             : "Lieu de chargement (optionnel)",
           "ex: ABU DHABI INTERNATIONAL",
