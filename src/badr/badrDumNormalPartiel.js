@@ -954,9 +954,15 @@ class BADRDumNormalPartiel {
 
   async _step7_documents(iframe, ach) {
     log.info("Step 6 — Uploading documents…");
+    this._annexShotDir = ach.folderPath || null; // failure screenshots
+    // The Articles save just before can still be processing in BADR: wait until
+    // it is idle, or the annex upload is processed against a busy view and
+    // dropped (seen 11/12 + 14/12 — a manual retry later always worked).
+    await this._waitBadrIdle(iframe, "avant l'onglet Documents");
     await iframe.locator("a[href='#mainTab:tab7']").click();
     await iframe.locator("#mainTab\\:form7").waitFor({ timeout: 10000 });
     await this.page.waitForTimeout(500);
+    await this._waitBadrIdle(iframe, "onglet Documents");
 
     // ── Document 1: FACTURE (manifest PDF) — split into ≤2 MB parts if needed ──
     await this._addManifestFacture(iframe, ach);
@@ -1128,9 +1134,116 @@ class BADRDumNormalPartiel {
     }
   }
 
+  // Waits until no BADR "Traitement en cours…" overlay is visible, in the iframe
+  // AND in the main page (Sauvegarder / tab AJAX). Never throws: after maxMs it
+  // logs and lets the caller go on (the upload check still catches a failure).
+  async _waitBadrIdle(iframe, label, maxMs = 60000) {
+    const busy = async () =>
+      (await iframe.locator(".ui-blockui-content:visible").count().catch(() => 0)) +
+      (await this.page.locator(".ui-blockui-content:visible").count().catch(() => 0));
+    const deadline = Date.now() + maxMs;
+    let logged = false;
+    while (Date.now() < deadline) {
+      if ((await busy()) === 0) {
+        // Stay idle a moment: chained AJAX calls show the spinner again.
+        await this.page.waitForTimeout(800);
+        if ((await busy()) === 0) return;
+      }
+      if (!logged) {
+        log.info(`BADR occupé (${label}) — attente de la fin du traitement…`);
+        logged = true;
+      }
+      await this.page.waitForTimeout(1000);
+    }
+    log.warn(`BADR toujours occupé après ${maxMs / 1000}s (${label}) — on continue`);
+  }
+
+  // BADR's own message after a failed action. It is shown in the MAIN page
+  // (#rapportMsgForm), outside #iframeMenu, so it must be read from there too.
+  async _readBadrMessages(iframe) {
+    const sel =
+      "#rapportMsgForm .ui-messages-error, #rapportMsgForm .ui-messages-warn, " +
+      "#rapportMsgForm .ui-messages-info, .ui-growl-message, .ui-messages-error";
+    const texts = [];
+    for (const scope of [this.page, iframe]) {
+      const loc = scope.locator(sel);
+      const n = await loc.count().catch(() => 0);
+      for (let i = 0; i < n; i++) {
+        const el = loc.nth(i);
+        if (!(await el.isVisible().catch(() => false))) continue;
+        const t = (await el.textContent().catch(() => "")).replace(/\s+/g, " ").trim();
+        if (t && !texts.includes(t)) texts.push(t);
+      }
+    }
+    // PrimeFaces file-upload errors are rendered inside the upload widget.
+    const fu = iframe.locator("#mainTab\\:form7\\:comp2 .files tr, #mainTab\\:form7\\:comp2 .ui-messages-error");
+    const fn = await fu.count().catch(() => 0);
+    for (let i = 0; i < fn; i++) {
+      const t = (await fu.nth(i).textContent().catch(() => "")).replace(/\s+/g, " ").trim();
+      if (t && !texts.includes(t)) texts.push(t);
+    }
+    return texts.join(" | ");
+  }
+
+  async _screenshotAnnex(typeLabel, attempt) {
+    const dir = this._annexShotDir;
+    if (!dir || !fs.existsSync(dir)) return null;
+    const dest = path.join(
+      dir,
+      `screenshot-annexe-${sanitizeFilename(typeLabel)}-tentative-${attempt}.png`,
+    );
+    try {
+      await this.page.screenshot({ path: dest, fullPage: false });
+      return dest;
+    } catch {
+      return null;
+    }
+  }
+
+  // Upload ONE prepared file as an annexe row, with retries: BADR sometimes
+  // drops the upload (row never appears) while a manual retry works. Before a
+  // retry the row count is re-checked, so a late row is never uploaded twice.
+  async _uploadPreparedDoc(iframe, opts) {
+    const { typeLabel, expectLabel, expectedCount } = opts;
+    const MAX_ATTEMPTS = 3;
+    const rowsForLabel = iframe.locator(
+      `#mainTab\\:form7\\:listFichiersAnnexeDT_data tr:has-text("${expectLabel}")`,
+    );
+    let lastMsg = "";
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      await this._waitBadrIdle(iframe, `upload ${typeLabel}`);
+      if ((await rowsForLabel.count().catch(() => 0)) >= expectedCount) {
+        log.info(`Document ${typeLabel} présent dans la liste (arrivé en retard) ✓`);
+        return;
+      }
+      if (attempt > 1) {
+        log.warn(
+          `Upload ${typeLabel}: nouvelle tentative ${attempt}/${MAX_ATTEMPTS}${lastMsg ? ` (BADR: ${lastMsg})` : ""}`,
+        );
+        // Re-open the Documents tab so the annex form is fresh.
+        await iframe.locator("a[href='#mainTab:tab7']").click().catch(() => {});
+        await iframe.locator("#mainTab\\:form7").waitFor({ timeout: 10000 }).catch(() => {});
+        await this._waitBadrIdle(iframe, `onglet Documents (tentative ${attempt})`);
+      }
+      const ok = await this._uploadPreparedDocOnce(iframe, opts);
+      if (ok) return;
+      lastMsg = await this._readBadrMessages(iframe);
+      const shot = await this._screenshotAnnex(typeLabel, attempt);
+      log.warn(
+        `Upload ${typeLabel} absent de la liste après la tentative ${attempt}/${MAX_ATTEMPTS}` +
+          `${lastMsg ? ` — message BADR: ${lastMsg}` : " — aucun message BADR visible"}` +
+          `${shot ? ` — capture: ${shot}` : ""}`,
+      );
+    }
+    throw new Error(
+      `Upload of ${typeLabel} did not appear in the document list after ${MAX_ATTEMPTS} tentatives` +
+        (lastMsg ? ` — BADR: ${lastMsg}` : ""),
+    );
+  }
+
   // Perform the BADR annexe UI steps for ONE prepared file, then verify that the
-  // number of rows for expectLabel has reached expectedCount.
-  async _uploadPreparedDoc(
+  // number of rows for expectLabel has reached expectedCount. Returns true/false.
+  async _uploadPreparedDocOnce(
     iframe,
     { typeLabel, reference, expectLabel, filePath, displayName, expectedCount },
   ) {
@@ -1278,12 +1391,9 @@ class BADRDumNormalPartiel {
       }
       await this.page.waitForTimeout(500);
     }
-    if (!ok) {
-      throw new Error(
-        `Upload of ${typeLabel} did not appear in the document list`,
-      );
-    }
+    if (!ok) return false;
     log.info(`Document ${typeLabel} uploaded successfully`);
+    return true;
   }
 
   // ── STEP 7 (8) — Demandes Diverses Tab ──────────────────────────────────

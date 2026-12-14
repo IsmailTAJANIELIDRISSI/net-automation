@@ -2278,7 +2278,13 @@ async function runPartielDumFlow(acheminement) {
   );
   let manualPartiels = null;
   if (typedSeqs.some(Boolean)) {
-    const lieu = String(acheminement.lieuChargement || "").trim();
+    // Card's Lieu, else the lieu of the lots BADR already found (the Vol inputs
+    // are pre-shown from those lots, so editing one keeps their lieu).
+    const lieu = String(
+      acheminement.lieuChargement ||
+        (acheminement.partiels || []).find((p) => p?.lieu)?.lieu ||
+        "",
+    ).trim();
     const parsed = typedSeqs.map((s) =>
       s.match(/^0*(\d+)\s*-?\s*([A-Za-z])$/),
     );

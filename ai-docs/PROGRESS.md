@@ -5,6 +5,31 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-14 — Partiel card: lots found in BADR shown in the Vol inputs
+
+**Problem:** lots found by the BADR lot search were shown in a separate read-only "Séquences trouvées dans BADR — Part 1 / Part 2" list, below the "Vol 1 / Vol 2" inputs, which were left empty. That's the same information twice.
+
+**Change:**
+- `AcheminementCard.jsx`: the "Part" list is removed. Each lot found in BADR is shown in its Vol input (Vol 1 … Vol N, green, "BADR" tag), and "Nombre de lots" follows the number of lots (more than 5 if BADR found more). The found values are **not saved as typed séquences**, so every launch still searches BADR and can find a later vol (3-vol partiel, or 1 of 2 still waiting). Editing a Vol input or the count takes over: the shown values become typed séquences. Clearing them all goes back to the BADR values.
+- `electron/main.js`: typed séquences with an empty Lieu now use the lieu of the lots found in BADR.
+- Non-partiel is unchanged: the lot found already fills the single "Séquence" input.
+
+**Files changed:** `src/ui/components/AcheminementCard.jsx`, `electron/main.js`
+
+## 2026-12-14 — Partiel annex upload: wait for BADR, retry, report BADR's message
+
+**Problem:** "Upload of FACTURE did not appear in the document list" on 11/12 (part 2 of 2) and 14/12 (a single 1.5 MB part). BADR's spinner ran a few seconds, then the annex form was reset (Référence and Date empty) with no row added. The operator's manual upload on the same declaration worked a bit later. Both failures came after the 27/11 change that runs Documents right after the Articles save. Likely cause: the upload is sent while BADR is still busy with the previous save. BADR's own message was never captured: it is shown in the main page (`#rapportMsgForm`), outside `#iframeMenu`.
+
+**Change (`src/badr/badrDumNormalPartiel.js`):**
+- `_waitBadrIdle`: waits until no "Traitement en cours…" overlay is visible, in the iframe and in the main page. It runs before opening the Documents tab, after opening it, and before each upload.
+- `_uploadPreparedDoc` retries up to 3 times (re-opening the Documents tab). Before each retry it re-counts the rows, so a row that arrives late is never uploaded twice. The old single try is now `_uploadPreparedDocOnce`, unchanged apart from returning true/false.
+- On each failed try it logs BADR's message (main page + iframe + upload widget) and saves `screenshot-annexe-<TYPE>-tentative-<n>.png` in the LTA folder. The final error includes BADR's message.
+- Tests: `test/annexUpload.test.js`.
+
+**Not verified live.** If it still fails, the log line "message BADR: …" and the screenshot will show why.
+
+**Files changed:** `src/badr/badrDumNormalPartiel.js`, `test/annexUpload.test.js`
+
 ## 2026-12-09 — Partiel card: ✓ confirm amounts + currencies before launch
 
 **Problem:** on partiel LTAs the operator sometimes launched without checking Valeur totale + devise or Valeur fret MAWB + devise MAWB. MAWB extraction can misread them (e.g. MYR).
