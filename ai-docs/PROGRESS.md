@@ -5,6 +5,20 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-14 — Partiel annex upload: fields committed (AJAX idle) before the file is sent
+
+**Problem:** FACTURE still not uploaded after the retry fix: attempt 1/3 failed again with no BADR message. BADR saves Type / Référence / Date through its own AJAX calls, and those don't always show the "Traitement en cours…" overlay. The file was sent 0.5 s after the date was picked; if BADR was slower, the file arrived first and was ignored, and the form came back empty. The other BADR app had the same bug and fixed it with `_ensure_annex_fields_committed`.
+
+**Change (`src/badr/badrDumNormalPartiel.js`):**
+- `_waitAjaxIdle`: waits until `jQuery.active` + the PrimeFaces AJAX queue are 0 (2 checks in a row, 20 s max, never throws). It runs after the type, after the référence and after the date.
+- `_ensureAnnexFieldsCommitted` runs right before `setInputFiles`. It blurs the current field and waits for AJAX. It then checks the Type, Référence and Date and re-enters any value BADR lost (logged as "Champs annexe perdus puis ressaisis"). It waits for the overlay and AJAX again, then 1 s, and logs the three values sent with the file.
+- `_pickAnnexDate`: if the calendar didn't fill the date, it types today (dd/mm/yyyy) and fires change/blur.
+- `_uploadPreparedDocOnce` is split into helpers (`_selectAnnexType`, `_fillAnnexReference`, `_pickAnnexDate`, `_waitAnnexRow`). There is no behaviour change apart from the waits above.
+
+**Tests:** `test/annexUpload.test.js` has 4 new tests: nothing re-entered when the fields are set, the date re-picked when lost, type and référence re-entered, and the AJAX wait needing 0 twice.
+
+**Files changed:** `src/badr/badrDumNormalPartiel.js`, `test/annexUpload.test.js`
+
 ## 2026-12-14 — Partiel card: lots found in BADR shown in the Vol inputs
 
 **Problem:** lots found by the BADR lot search were shown in a separate read-only "Séquences trouvées dans BADR — Part 1 / Part 2" list, below the "Vol 1 / Vol 2" inputs, which were left empty. That's the same information twice.

@@ -54,3 +54,55 @@ test("3 failed tries → error carries BADR's message", async () => {
   await assert.rejects(f.run(), /did not appear .* 3 tentatives — BADR: Date obligatoire/);
   assert.equal(f.attempts.length, 3);
 });
+
+// ── Fields committed before the file is sent ──────────────────────────────
+
+/** Fake form7: field values + jQuery.active sequence; records every action. */
+function fakeForm({ type = "FACTURE", ref = "fac", date = "14/12/2026", active = [0] }) {
+  const dum = new BADRDumNormalPartiel({ waitForTimeout: async () => {} });
+  const calls = [];
+  let poll = 0;
+  const iframe = {
+    locator: () => ({
+      evaluate: async () => {
+        calls.push("ajax-check");
+        return active[Math.min(poll++, active.length - 1)];
+      },
+    }),
+  };
+  dum._waitBadrIdle = async () => {};
+  dum._annexTypeShown = async () => type;
+  dum._annexRefValue = async () => ref;
+  dum._annexDateValue = async () => date;
+  dum._selectAnnexType = async () => { calls.push("type"); type = "FACTURE"; };
+  dum._fillAnnexReference = async () => { calls.push("ref"); ref = "fac"; return true; };
+  dum._pickAnnexDate = async () => { calls.push("date"); date = "14/12/2026"; return true; };
+  const run = () =>
+    dum._ensureAnnexFieldsCommitted(iframe, { typeLabel: "FACTURE", reference: "fac" });
+  return { dum, iframe, run, calls };
+}
+
+test("fields all set → nothing re-entered, waits for AJAX", async () => {
+  const f = fakeForm({});
+  await f.run();
+  assert.deepEqual(f.calls.filter((c) => c !== "ajax-check"), []);
+  assert.ok(f.calls.includes("ajax-check"));
+});
+
+test("BADR lost the date → date picked again before the file is sent", async () => {
+  const f = fakeForm({ date: "" });
+  await f.run();
+  assert.deepEqual(f.calls.filter((c) => c !== "ajax-check"), ["date"]);
+});
+
+test("lost référence and type → both re-entered", async () => {
+  const f = fakeForm({ type: "TITRE DE TRANSPORT", ref: "" });
+  await f.run();
+  assert.deepEqual(f.calls.filter((c) => c !== "ajax-check"), ["type", "ref"]);
+});
+
+test("_waitAjaxIdle waits until jQuery.active is 0 twice in a row", async () => {
+  const f = fakeForm({ active: [2, 1, 0, 1, 0, 0] });
+  assert.equal(await f.dum._waitAjaxIdle(f.iframe, 5000), true);
+  assert.equal(f.calls.length, 6);
+});
