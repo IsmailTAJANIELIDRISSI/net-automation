@@ -1247,7 +1247,47 @@ class BADRDumNormalPartiel {
     iframe,
     { typeLabel, reference, expectLabel, filePath, displayName, expectedCount },
   ) {
-    // Select type
+    await this._selectAnnexType(iframe, typeLabel);
+    await this._waitAjaxIdle(iframe);
+    if (!(await this._fillAnnexReference(iframe, reference))) {
+      throw new Error("Impossible de saisir la référence du document annexe");
+    }
+    await this._waitAjaxIdle(iframe);
+    await this._pickAnnexDate(iframe);
+
+    // BADR saves Type / Référence / Date through its own AJAX calls. A file sent
+    // before those finish is ignored (row never appears, no message) — the only
+    // difference with a manual upload is the delay. Make sure all three are set
+    // and BADR is idle before sending the file.
+    await this._ensureAnnexFieldsCommitted(iframe, { typeLabel, reference });
+
+    // Upload from a buffer with a clean, original-based name. setInputFiles(path)
+    // would send the temp file's name (e.g. "manifest_resaved_<ts>_…"), and BADR
+    // rejects filenames > 50 chars. Keep the original name, clamped to 50 chars.
+    let uploadName = displayName || path.basename(filePath);
+    if (uploadName.length > 50) {
+      const ext = path.extname(uploadName) || ".pdf";
+      const stem = uploadName.slice(0, uploadName.length - ext.length);
+      uploadName = stem.slice(0, 50 - ext.length) + ext;
+    }
+    log.info(
+      `Uploading ${typeLabel} "${uploadName}" (${(fs.statSync(filePath).size / 1024).toFixed(0)} KB)…`,
+    );
+    const fileInput = iframe
+      .locator("#mainTab\\:form7\\:comp2_input, input[id*='annexeFile']")
+      .first();
+    await fileInput.setInputFiles({
+      name: uploadName,
+      mimeType: "application/pdf",
+      buffer: fs.readFileSync(filePath),
+    });
+    await this.page.waitForTimeout(500);
+    return await this._waitAnnexRow(iframe, { typeLabel, expectLabel, expectedCount });
+  }
+
+  // ── Annex form helpers ───────────────────────────────────────────────────
+
+  async _selectAnnexType(iframe, typeLabel) {
     const typeTrigger = iframe
       .locator("#mainTab\\:form7\\:comp1 .ui-selectonemenu-trigger")
       .first();
@@ -1258,18 +1298,67 @@ class BADRDumNormalPartiel {
       await typeItem.click();
       await this.page.waitForTimeout(300);
     }
+  }
 
-    // Reference — REQUIRED by BADR ("Veuillez saisir la référence du document
-    // annexe"). Mirrors the proven Selenium approach for this exact form: type
-    // with real keystrokes (PrimeFaces captures the value live), verify it stuck,
-    // and retry up to 3× re-locating the field. The JSF id is dynamic and other
-    // tabs also render a "Référence" label, so the locators are scoped to the
-    // annexe form (mainTab:form7) / the maxlength=10 reference input.
-    const refSelectors = [
-      'xpath=//*[@id="mainTab:form7"]//tr[td//label[contains(normalize-space(),"Référence")]]//input[@type="text" and @maxlength="10"]',
-      'xpath=//label[contains(text(),"Référence")]/parent::td/following-sibling::td//input[@type="text" and @maxlength="10"]',
-      'xpath=//input[contains(@id,"mainTab:form7:j_id") and @type="text" and @maxlength="10" and not(@disabled)]',
-    ];
+  async _annexTypeShown(iframe) {
+    return (
+      await iframe
+        .locator("#mainTab\\:form7\\:comp1_label")
+        .textContent()
+        .catch(() => "")
+    ).trim();
+  }
+
+  // Waits until the iframe has no AJAX in flight (jQuery + PrimeFaces queue),
+  // twice in a row. Never throws: after maxMs it logs and goes on.
+  async _waitAjaxIdle(iframe, maxMs = 20000) {
+    const pending = () =>
+      iframe
+        .locator("body")
+        .evaluate(() => {
+          const jq = window.jQuery ? window.jQuery.active || 0 : 0;
+          const q = window.PrimeFaces?.ajax?.Queue?.requests;
+          return jq + (Array.isArray(q) ? q.length : 0);
+        })
+        .catch(() => 0);
+    const deadline = Date.now() + maxMs;
+    let idleChecks = 0;
+    while (Date.now() < deadline) {
+      if ((await pending()) === 0) {
+        if (++idleChecks >= 2) return true;
+      } else {
+        idleChecks = 0;
+      }
+      await this.page.waitForTimeout(300);
+    }
+    log.warn(`Requêtes AJAX BADR encore en cours après ${maxMs / 1000}s — on continue`);
+    return false;
+  }
+
+  // Reference — REQUIRED by BADR ("Veuillez saisir la référence du document
+  // annexe"). Mirrors the proven Selenium approach for this exact form: type
+  // with real keystrokes (PrimeFaces captures the value live), verify it stuck,
+  // and retry up to 3× re-locating the field. The JSF id is dynamic and other
+  // tabs also render a "Référence" label, so the locators are scoped to the
+  // annexe form (mainTab:form7) / the maxlength=10 reference input.
+  static ANNEX_REF_SELECTORS = [
+    'xpath=//*[@id="mainTab:form7"]//tr[td//label[contains(normalize-space(),"Référence")]]//input[@type="text" and @maxlength="10"]',
+    'xpath=//label[contains(text(),"Référence")]/parent::td/following-sibling::td//input[@type="text" and @maxlength="10"]',
+    'xpath=//input[contains(@id,"mainTab:form7:j_id") and @type="text" and @maxlength="10" and not(@disabled)]',
+  ];
+
+  async _annexRefValue(iframe) {
+    for (const sel of BADRDumNormalPartiel.ANNEX_REF_SELECTORS) {
+      const el = iframe.locator(sel).first();
+      if (await el.isVisible().catch(() => false)) {
+        return (await el.inputValue().catch(() => "")).trim();
+      }
+    }
+    return "";
+  }
+
+  async _fillAnnexReference(iframe, reference) {
+    const refSelectors = BADRDumNormalPartiel.ANNEX_REF_SELECTORS;
     let refOk = false;
     for (let attempt = 1; attempt <= 3 && !refOk; attempt++) {
       for (const sel of refSelectors) {
@@ -1301,12 +1390,23 @@ class BADRDumNormalPartiel {
       }
       if (!refOk) await this.page.waitForTimeout(800);
     }
-    if (!refOk) {
-      throw new Error("Impossible de saisir la référence du document annexe");
-    }
-    await this.page.waitForTimeout(500);
+    if (refOk) await this.page.waitForTimeout(500);
+    return refOk;
+  }
 
-    // Date — jQuery UI datepicker ignores .fill(); must click through calendar UI.
+  async _annexDateValue(iframe) {
+    return (
+      await iframe
+        .locator("#mainTab\\:form7\\:dateannexe_input")
+        .inputValue()
+        .catch(() => "")
+    ).trim();
+  }
+
+  // Date — jQuery UI datepicker ignores .fill(); must click through calendar UI.
+  // Fallback when the calendar does not open: type today's date (dd/mm/yyyy)
+  // and fire change/blur so BADR's "validerDate" handler saves it.
+  async _pickAnnexDate(iframe) {
     const calTrigger = iframe.locator(
       "#mainTab\\:form7\\:dateannexe .ui-datepicker-trigger",
     );
@@ -1314,39 +1414,81 @@ class BADRDumNormalPartiel {
       .waitFor({ state: "visible", timeout: 5000 })
       .catch(() => {});
     if (await calTrigger.isVisible().catch(() => false)) {
-      await calTrigger.click();
-      const calDiv = iframe.locator("#ui-datepicker-div");
-      await calDiv.waitFor({ state: "visible", timeout: 5000 });
-      const todayCell = iframe.locator(
-        "#ui-datepicker-div td.ui-datepicker-today a",
-      );
-      await todayCell.waitFor({ state: "visible", timeout: 3000 });
-      await todayCell.click();
-      await this.page.waitForTimeout(300);
+      try {
+        await calTrigger.click();
+        const calDiv = iframe.locator("#ui-datepicker-div");
+        await calDiv.waitFor({ state: "visible", timeout: 5000 });
+        const todayCell = iframe.locator(
+          "#ui-datepicker-div td.ui-datepicker-today a",
+        );
+        await todayCell.waitFor({ state: "visible", timeout: 3000 });
+        await todayCell.click();
+        await this.page.waitForTimeout(300);
+      } catch (e) {
+        log.warn(`Calendrier de la date annexe: ${e.message}`);
+      }
     }
+    if (await this._annexDateValue(iframe)) return true;
 
-    // Upload from a buffer with a clean, original-based name. setInputFiles(path)
-    // would send the temp file's name (e.g. "manifest_resaved_<ts>_…"), and BADR
-    // rejects filenames > 50 chars. Keep the original name, clamped to 50 chars.
-    let uploadName = displayName || path.basename(filePath);
-    if (uploadName.length > 50) {
-      const ext = path.extname(uploadName) || ".pdf";
-      const stem = uploadName.slice(0, uploadName.length - ext.length);
-      uploadName = stem.slice(0, 50 - ext.length) + ext;
+    const d = new Date();
+    const today = `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}/${d.getFullYear()}`;
+    const dateInput = iframe.locator("#mainTab\\:form7\\:dateannexe_input");
+    if (!(await dateInput.isVisible().catch(() => false))) return false;
+    await dateInput.fill(today).catch(() => {});
+    await dateInput
+      .evaluate((el) => {
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        el.blur();
+      })
+      .catch(() => {});
+    await this.page.waitForTimeout(300);
+    return !!(await this._annexDateValue(iframe));
+  }
+
+  // Right before the file is sent: blur the current field, make sure Type,
+  // Référence and Date are all set (re-enter the ones BADR lost), wait for every
+  // AJAX request to finish, then 1 s. Same fix as the other BADR app
+  // (_ensure_annex_fields_committed).
+  async _ensureAnnexFieldsCommitted(iframe, { typeLabel, reference }) {
+    await iframe
+      .locator("body")
+      .evaluate(() => {
+        const el = document.activeElement;
+        if (el && el !== document.body && typeof el.blur === "function") el.blur();
+      })
+      .catch(() => {});
+    await this._waitAjaxIdle(iframe);
+
+    const redone = [];
+    const shownType = await this._annexTypeShown(iframe);
+    if (shownType && !shownType.includes(typeLabel)) {
+      redone.push(`type ("${shownType}")`);
+      await this._selectAnnexType(iframe, typeLabel);
+      await this._waitAjaxIdle(iframe);
     }
+    if ((await this._annexRefValue(iframe)) !== reference) {
+      redone.push("référence");
+      await this._fillAnnexReference(iframe, reference);
+      await this._waitAjaxIdle(iframe);
+    }
+    if (!(await this._annexDateValue(iframe))) {
+      redone.push("date");
+      await this._pickAnnexDate(iframe);
+      await this._waitAjaxIdle(iframe);
+    }
+    if (redone.length) {
+      log.warn(`Champs annexe perdus puis ressaisis avant l'envoi : ${redone.join(", ")}`);
+    }
+    await this._waitBadrIdle(iframe, "avant l'envoi du fichier annexe");
+    await this._waitAjaxIdle(iframe);
+    await this.page.waitForTimeout(1000);
     log.info(
-      `Uploading ${typeLabel} "${uploadName}" (${(fs.statSync(filePath).size / 1024).toFixed(0)} KB)…`,
+      `Annexe prête : type="${await this._annexTypeShown(iframe)}", référence="${await this._annexRefValue(iframe)}", date="${await this._annexDateValue(iframe)}"`,
     );
-    const fileInput = iframe
-      .locator("#mainTab\\:form7\\:comp2_input, input[id*='annexeFile']")
-      .first();
-    await fileInput.setInputFiles({
-      name: uploadName,
-      mimeType: "application/pdf",
-      buffer: fs.readFileSync(filePath),
-    });
-    await this.page.waitForTimeout(500);
+  }
 
+  // After setInputFiles: wait for the upload spinner to clear, then for the row.
+  async _waitAnnexRow(iframe, { typeLabel, expectLabel, expectedCount }) {
     // The upload runs an AJAX "Traitement en cours…" spinner (PrimeFaces blockUI).
     // BADR can be slow — WAIT FOR THE SPINNER TO ACTUALLY CLEAR before deciding,
     // rather than a short fixed timeout. Target only the VISIBLE blockUI: there are
