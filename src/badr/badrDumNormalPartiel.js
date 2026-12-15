@@ -282,6 +282,85 @@ class BADRDumNormalPartiel {
    *   immediately after an action without throwing).
    * Returns whatever the step function returns.
    */
+  /**
+   * Verdict on the Préapurement DS totals (sum of the lots found in BADR) vs the
+   * LTA (manifest colis / poids). Waiting for another vol can only ADD colis and
+   * poids, so:
+   *  - colis short AND poids short (or poids unknown)  → "waiting_vol"
+   *  - anything OVER the LTA, or colis short while the poids is already
+   *    complete                                         → "rectification"
+   *  - colis equal, poids short                         → "poids"
+   *  - all within tolerance (poids ±1 kg)               → no mismatch
+   * `lots` = [{ serie, cle, poids, nbr }] (optional, for the message only).
+   */
+  static classifyLotTotals({
+    totalPoids,
+    totalNbr,
+    expectedPoids,
+    expectedNbr,
+    lots = [],
+  }) {
+    const TOL = 1; // kg
+    const kg = (v) => `${+Number(v || 0).toFixed(2)} kg`;
+    const signed = (v, unit = "") =>
+      `${v > 0 ? "+" : ""}${+Number(v).toFixed(2)}${unit}`;
+    const n = lots.length;
+    const hasNbr = expectedNbr > 0;
+    const hasPoids = expectedPoids > 0;
+    const dNbr = hasNbr ? totalNbr - expectedNbr : 0;
+    const dPoids = hasPoids ? totalPoids - expectedPoids : 0;
+    const colisOver = dNbr > 0;
+    const colisShort = dNbr < 0;
+    const poidsOver = dPoids > TOL;
+    const poidsShort = dPoids < -TOL;
+
+    const lotsWord =
+      n === 1 ? "du lot trouvé" : n > 1 ? `des ${n} lots trouvés` : "des lots trouvés";
+    const badrSide = `la somme ${lotsWord} dans BADR = ${totalNbr} colis / ${kg(totalPoids)}`;
+    const ltaSide = `la LTA indique ${hasNbr ? expectedNbr : "?"} colis / ${hasPoids ? kg(expectedPoids) : "? kg"}`;
+    const lotList = lots.length
+      ? ` Lots : ${lots.map((l) => `${l.serie}${l.cle ? ` ${l.cle}` : ""} = ${l.nbr} colis / ${kg(l.poids)}`).join(" ; ")}.`
+      : "";
+
+    if (colisOver || poidsOver || (colisShort && hasPoids && !poidsShort)) {
+      const fields = [];
+      if (dNbr !== 0) fields.push("le nombre de colis");
+      if (Math.abs(dPoids) > TOL) fields.push("le poids");
+      const why =
+        colisOver || poidsOver
+          ? `Les lots BADR dépassent déjà la LTA (${[colisOver && "colis", poidsOver && "poids"].filter(Boolean).join(" et ")}) — un autre vol ne peut pas combler cet écart.`
+          : `Le poids des lots est déjà complet — il ne manque pas de vol, c'est le nombre de colis de la LTA qui diffère.`;
+      return {
+        mismatch: true,
+        kind: "rectification",
+        fields,
+        errorMessage:
+          `Merci de rectifier la LTA (${fields.join(" et ") || "poids / nombre de colis"}) : ${badrSide}, mais ${ltaSide} ` +
+          `(écart colis ${signed(dNbr)}, poids ${signed(dPoids, " kg")}). ${why}${lotList}`,
+      };
+    }
+    if (colisShort) {
+      const nextVol = n + 1;
+      return {
+        mismatch: true,
+        kind: "waiting_vol",
+        nextVol,
+        errorMessage:
+          `En attente du ${nextVol}ème vol : ${badrSide}, ${ltaSide} ` +
+          `(il manque ${-dNbr} colis${hasPoids ? ` / ${kg(-dPoids)}` : ""}).${lotList}`,
+      };
+    }
+    if (poidsShort) {
+      return {
+        mismatch: true,
+        kind: "poids",
+        errorMessage:
+          `Poids différent : ${badrSide}, ${ltaSide} (colis identiques, écart poids ${signed(dPoids, " kg")}).${lotList}`,
+      };
+    }
+    return { mismatch: false };
+  }
+
   // Checkpoint patch for a Step 5 mismatch result. main.js reads `poidsMismatch`
   // from the state to send the right email/badge. Shared by run() and the early
   // precheck so both produce the exact same state.
@@ -300,6 +379,8 @@ class BADRDumNormalPartiel {
         totalNbr: result.totalNbr,
         expectedPoids: result.expectedPoids,
         expectedNbr: result.expectedNbr,
+        fields: result.fields ?? null,
+        lots: result.lots ?? null,
         screenshotPath: result.screenshotPath ?? null,
       },
     };
@@ -829,7 +910,12 @@ class BADRDumNormalPartiel {
             .replace(",", "."),
         ) || 0;
       const nbrVal = parseInt(String(nbrText).replace(/[^\d]/g, ""), 10) || 0;
-      weightReadings.push({ poids: poidsVal, nbr: nbrVal });
+      weightReadings.push({
+        poids: poidsVal,
+        nbr: nbrVal,
+        serie: p.serie,
+        cle: p.cle,
+      });
       log.info(
         `Step 5 — Lot ${i + 1} poids=${poidsVal} nbrContenant=${nbrVal}`,
       );
@@ -852,37 +938,21 @@ class BADRDumNormalPartiel {
     );
     const expectedNbr = parseInt(String(ach.nombreContenant || "0"), 10);
     const poidsDiff = Math.abs(totalPoids - expectedPoids);
-    const lotsCount = partiels.length;
     const totals = { totalPoids, totalNbr, expectedPoids, expectedNbr };
 
-    // 1. Colis check FIRST: if the lots' total nbr de contenant ≠ the manifest,
-    //    not all flights have arrived → still waiting for the next vol.
-    if (expectedNbr > 0 && totalNbr !== expectedNbr) {
-      const nextVol = lotsCount + 1;
-      const msg = `Nbre contenant lots=${totalNbr} ≠ manifeste=${expectedNbr} — en attente du ${nextVol}ème vol`;
-      log.warn(`Step 5 — ${msg}`);
+    const verdict = BADRDumNormalPartiel.classifyLotTotals({
+      ...totals,
+      lots: weightReadings,
+    });
+    if (verdict.mismatch) {
+      if (verdict.kind === "waiting_vol") log.warn(`Step 5 — ${verdict.errorMessage}`);
+      else log.error(`Step 5 — ${verdict.errorMessage}`);
       const screenshotPath = await this._screenshotLots(iframe, ach);
       return {
-        mismatch: true,
-        kind: "waiting_vol",
-        nextVol,
+        ...verdict,
         screenshotPath,
-        errorMessage: msg,
-        ...totals,
-      };
-    }
-
-    // 2. Colis OK → poids check.
-    if (poidsDiff > 1) {
-      const msg = `Poids différent : somme des lots=${totalPoids.toFixed(2)} kg vs manifeste=${expectedPoids} kg (écart=${poidsDiff.toFixed(2)} kg)`;
-      log.error(msg);
-      const screenshotPath = await this._screenshotLots(iframe, ach);
-      return {
-        mismatch: true,
-        kind: "poids",
-        screenshotPath,
-        errorMessage: msg,
         actualPoids: totalPoids,
+        lots: weightReadings,
         ...totals,
       };
     }

@@ -549,7 +549,7 @@ export default function App() {
           `🔄 ${ach.name} ajouté au traitement en cours (sessions ouvertes).`,
         );
       } else if (res?.busy) {
-        addLog("warn", "UI", "Soumission en cours — réessayez dans un instant.");
+        addLog("warn", "UI", res.error || "Soumission en cours — réessayez dans un instant.");
       }
       return;
     }
@@ -654,7 +654,7 @@ export default function App() {
           "🔄 LTA(s) ajouté(s) au traitement en cours — les LTAs déjà traités sont ignorés (sessions ouvertes).",
         );
       } else if (res?.busy) {
-        addLog("warn", "UI", "Soumission en cours — réessayez dans un instant.");
+        addLog("warn", "UI", res.error || "Soumission en cours — réessayez dans un instant.");
       }
       return;
     }

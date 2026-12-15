@@ -272,10 +272,9 @@ let sharedBadrConn = null;
 // at most once every MANIFEST_CHECK_INTERVAL_MS (persisted via manifestLastCheckAt
 // — survives app restarts, so a relaunch after the interval re-checks). It is
 // NEVER dropped automatically — the app keeps re-checking every interval for as
-// long as it runs (the operator can always force an immediate re-check sooner by
-// clicking Lancer / Tout lancer / Ajouter au traitement, which also sweeps every
-// OTHER currently-waiting LTA — see forceManifestRecheck, retryWaitingManifest's
-// `force` param, and sweepManifestWatchExcept). The "pas encore manifest" email
+// long as it runs (the operator can force an immediate re-check of an LTA by
+// clicking its Lancer, or Tout lancer / Ajouter au traitement — only the LTAs
+// clicked are re-checked early; see forceManifestRecheck). The "pas encore manifest" email
 // fires only once per LTA (manifestNotified). This kills the previous
 // once-a-minute re-check + mail spam.
 const MANIFEST_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 h
@@ -572,46 +571,6 @@ async function manifestWatchTick() {
     }
   } finally {
     manifestWatchTickRunning = false;
-  }
-}
-
-// Force-recheck every OTHER currently-tracked waiting-manifest LTA (used only on
-// the NO-ACTIVE-BATCH path — see automation:run). The operator clicking Lancer on
-// one LTA is treated as "check BADR now" for every waiting-manifest LTA the app
-// knows about, not just the one clicked. `excludeFolderPath` is the LTA already
-// just handled directly by the caller (skip it — don't double-run it).
-// Runs sequentially (one BADR session) and best-effort: one failure logs and
-// continues to the next rather than aborting the whole sweep.
-async function sweepManifestWatchExcept(excludeFolderPath) {
-  const others = [...manifestWatch.entries()].filter(
-    ([fp]) => fp !== excludeFolderPath,
-  );
-  if (others.length === 0) return;
-  sendLog(
-    "info",
-    "BADR",
-    `Re-vérification manifeste demandée — ${others.length} autre(s) LTA(s) en attente également re-vérifiée(s)…`,
-  );
-  for (const [fp, entry] of others) {
-    const st = fs.existsSync(fp) ? getAutomationState(fp) : null;
-    if (!st || st.phase !== "waiting_manifest") {
-      manifestWatch.delete(fp); // progressed/deleted meanwhile — drop it
-      continue;
-    }
-    const ach = mergeSavedIntoAch(entry.ach, readAcheminementFile(fp));
-    try {
-      await withBusy(() =>
-        ach.partiel
-          ? runPartielDumFlow(ach)
-          : runAutomationTask(ach, { forceManifestRecheck: true }),
-      );
-    } catch (err) {
-      sendLog(
-        "error",
-        "Automation",
-        `Re-vérification "${ach.id}" échouée: ${err.message}`,
-      );
-    }
   }
 }
 
@@ -1579,11 +1538,10 @@ async function monitorPendingPortnetRequests(
   // Their manifest wasn't in BADR yet. Re-run the lot lookup (+ submit) — at most
   // once per MANIFEST_CHECK_INTERVAL_MS (manifestCheckThrottled) — and NEVER give
   // up: it stays in manifestRetry indefinitely, re-checked every interval for as
-  // long as this monitor runs. `force=true` (passed from drainInjectionQueue when
-  // the operator just queued a Lancer/Tout lancer/Ajouter au traitement) bypasses
-  // the interval for THIS pass only, so a manual click re-checks every
-  // waiting-manifest LTA right away instead of waiting out the hour.
-  async function retryWaitingManifest(force = false) {
+  // long as this monitor runs. An LTA the operator clicks (Lancer / Ajouter au
+  // traitement) is re-checked right away by drainInjectionQueue — only that one;
+  // the others keep their interval.
+  async function retryWaitingManifest() {
     if (manifestRetry.length === 0) return 0;
     let submitted = 0;
     const stillWaiting = [];
@@ -1603,26 +1561,20 @@ async function monitorPendingPortnetRequests(
         if (!pending.has(ach.id)) pending.set(ach.id, ach);
         continue;
       }
-      if (!force && manifestCheckThrottled(st)) {
+      if (manifestCheckThrottled(st)) {
         stillWaiting.push(ach); // interval not elapsed since last check — wait, no BADR work
         continue;
       }
       sendLog(
         "info",
         "BADR",
-        force
-          ? `Vérification manifeste pour "${ach.id}" (demandée par l'utilisateur)…`
-          : `Vérification manifeste pour "${ach.id}"…`,
+        `Vérification manifeste pour "${ach.id}"…`,
       );
       let r;
       try {
-        // Pass `force` through: retryWaitingManifest's own throttle check above was
-        // already bypassed for a forced sweep, but runAutomationTask has its OWN
-        // independent throttle guard — without this it would silently re-block here.
         r = await runAutomationTask(ach, {
           stopAfterSubmit: true,
           sharedPortnetPage: portnetPage,
-          forceManifestRecheck: force,
         });
       } catch (e) {
         sendLog("error", "Automation", `Nouvelle tentative "${ach.id}" échouée: ${e.message}`);
@@ -1658,11 +1610,8 @@ async function monitorPendingPortnetRequests(
     if (injectionQueue.length === 0) return 0;
     const reqs = injectionQueue.splice(0);
     let submitted = 0;
-    // The operator just clicked Lancer / Tout lancer / Ajouter au traitement — that
-    // IS a "check BADR now" request. Opportunistically force-recheck EVERY
-    // currently-waiting-manifest LTA in this batch (not just the one(s) queued),
-    // bypassing the 1 h interval for this one pass.
-    submitted += await retryWaitingManifest(/* force */ true);
+    // Only the LTAs the operator queued are checked now (forceManifestRecheck
+    // below). The other waiting-manifest LTAs keep their 1 h interval.
     for (const ach of reqs) {
       // Use the ach exactly as the UI sent it — it carries the operator's edits
       // (e.g. a corrected totalValue). Re-scanning would let PDF extraction
@@ -1706,6 +1655,12 @@ async function monitorPendingPortnetRequests(
           sharedPortnetPage: portnetPage,
           forceManifestRecheck: true,
         });
+        if (
+          res?.waitingManifest &&
+          !manifestRetry.some((a) => a.folderPath === ach.folderPath)
+        ) {
+          manifestRetry.push(ach); // still no manifest → re-checked every interval
+        }
         if (!ach.partiel && res?.success) {
           const s2 = getAutomationState(ach.folderPath);
           if (s2?.portnetRef && !s2.badrRef) {
@@ -2219,8 +2174,33 @@ async function runPartielDumFlow(acheminement) {
     return { success: false, waitingSignature: true };
   }
   if (checkpoint?.phase === "partiel_poids_mismatch") {
-    sendProgress(id, "weight-mismatch");
-    return { success: false, error: checkpoint.errorMessage };
+    // Stays stopped until the operator corrects the LTA colis/poids on the
+    // card: once they differ from the values that were checked, re-check.
+    const pm = checkpoint.poidsMismatch || {};
+    const nowNbr = parseInt(String(acheminement.nombreContenant || "0"), 10);
+    const nowPoids = parseFloat(String(acheminement.poidTotal || "0").replace(",", "."));
+    const rectified =
+      (pm.expectedNbr != null && nowNbr !== pm.expectedNbr) ||
+      (pm.expectedPoids != null && Math.abs(nowPoids - pm.expectedPoids) > 0.001);
+    if (!rectified) {
+      sendProgress(id, "weight-mismatch");
+      return { success: false, error: checkpoint.errorMessage };
+    }
+    sendLog(
+      "info",
+      "BADR",
+      `"${id}" — LTA rectifiée (${pm.expectedNbr} → ${nowNbr} colis, ${pm.expectedPoids} → ${nowPoids} kg) — nouvelle vérification des lots.`,
+    );
+  }
+  // A mismatch left by an earlier run (waiting vol / poids) must not be taken
+  // for this run's result: the catch below reads `poidsMismatch` to decide the
+  // email and the badge.
+  if (checkpoint?.poidsMismatch || checkpoint?.phase === "partiel_poids_mismatch") {
+    updateAutomationState(folderPath, {
+      poidsMismatch: null,
+      errorMessage: null,
+      ...(checkpoint.phase === "partiel_poids_mismatch" ? { phase: null } : {}),
+    });
   }
   // NOTE: no early-return for `partiel_waiting_lots`. An explicit "Lancer" must
   // RE-CHECK the lots (the operator clicks it because the 2nd vol may have arrived).
@@ -2421,8 +2401,12 @@ async function runPartielDumFlow(acheminement) {
         },
         badrConn,
       );
-      if (preRes?.mismatch && preRes.kind === "waiting_vol") {
-        // Colis short of the manifest → more vols to come (also for 1 lot).
+      if (
+        preRes?.mismatch &&
+        (preRes.kind === "waiting_vol" || preRes.kind === "rectification")
+      ) {
+        // Colis/poids short of the manifest → more vols to come; over the LTA
+        // → the LTA must be rectified. Both also apply to a single lot.
         preMismatch = { res: preRes, patch: pre.mismatchStatePatch(preRes) };
       } else if (singleLot) {
         // The one lot already holds every colis → nothing else to wait for.
@@ -3050,6 +3034,28 @@ async function notifyPartielPoidsMismatch(id, acheminement, state) {
         `Bonjour,\n\n` +
         `La somme du nombre de colis des lots (${pm.totalNbr}) ne correspond pas encore au manifeste (${pm.expectedNbr}) pour la LTA N° ${ref}.\n` +
         `Cela signifie que tous les vols ne sont pas encore arrivés — en attente du ${pm.nextVol}ème vol.\n\n` +
+        `Voir la capture des lots ci-jointe.\n\n-- MedAfrica --`,
+      attachments,
+    }).catch(() => {});
+  } else if (pm.kind === "rectification") {
+    const kg = (v) => `${+Number(v || 0).toFixed(2)} kg`;
+    const fields = (pm.fields || []).join(" et ") || "le poids et/ou le nombre de colis";
+    const lotLines = (pm.lots || [])
+      .map((l) => `  - Lot ${l.serie}${l.cle ? ` ${l.cle}` : ""} : ${l.nbr} colis / ${kg(l.poids)}`)
+      .join("\n");
+    await sendNotification({
+      subject: subjectWithOrdinal(
+        id,
+        `Merci de rectifier la LTA N° ${ref} (${fields})`,
+      ),
+      text:
+        `Bonjour,\n\n` +
+        `Les lots trouvés dans BADR ne correspondent pas à la LTA N° ${ref}.\n\n` +
+        `Somme des lots BADR : ${pm.totalNbr} colis / ${kg(pm.totalPoids)}\n` +
+        `LTA (manifeste)     : ${pm.expectedNbr} colis / ${kg(pm.expectedPoids)}\n` +
+        (lotLines ? `\nDétail des lots :\n${lotLines}\n` : "") +
+        `\n${state?.errorMessage || ""}\n\n` +
+        `Merci de rectifier ${fields} de la LTA, puis de relancer.\n\n` +
         `Voir la capture des lots ci-jointe.\n\n-- MedAfrica --`,
       attachments,
     }).catch(() => {});
@@ -3711,29 +3717,52 @@ function tryQueueDuringActiveBatch(items) {
 const WATCHER_BUSY_MSG =
   "Une re-vérification automatique du manifeste est en cours — réessayez dans un instant.";
 
+// Single "Lancer" runs share one BADR page: a click while another LTA is
+// running waits its turn (it used to start right away, in parallel, and both
+// runs closed each other's lot-search popup).
+let singleRunTail = Promise.resolve();
+let singleRunsPending = 0;
+
 ipcMain.handle("automation:run", async (_event, acheminement) => {
   const queued = tryQueueDuringActiveBatch([acheminement]);
   if (queued) return queued;
   // The background manifest watcher is mid re-check on the shared BADR page.
   if (watcherRunning) return { success: false, busy: true, error: WATCHER_BUSY_MSG };
-  // Explicit "Lancer" click — re-check the manifest now, don't wait out the interval.
-  const result = await withBusy(() =>
+  if (singleRunsPending > 0) {
+    sendLog(
+      "info",
+      "Automation",
+      `"${acheminement?.id}" en file — lancé dès que le LTA en cours est terminé.`,
+    );
+  }
+  singleRunsPending++;
+  appBusy++; // counted from the click, so the watcher doesn't slip in between runs
+  // Explicit "Lancer" click — re-check the manifest now, don't wait out the
+  // interval. Only the clicked LTA is checked: the other waiting-manifest LTAs
+  // keep their own 1 h interval (background watcher) until they're clicked.
+  const run = singleRunTail.then(() =>
     runAutomationTask(acheminement, { forceManifestRecheck: true }),
   );
-  // No batch/monitor is running here (we'd have been queued above otherwise) — the
-  // operator clicking Lancer is treated as "check BADR now" for every OTHER
-  // waiting-manifest LTA too (the idle background watcher's registry), not just
-  // this one. Best-effort; failures here don't affect the result already computed.
-  await sweepManifestWatchExcept(acheminement?.folderPath).catch((err) =>
-    sendLog("warn", "BADR", `Balayage manifeste échoué: ${err.message}`),
-  );
-  return result;
+  singleRunTail = run.catch(() => {});
+  try {
+    return await run;
+  } finally {
+    appBusy--;
+    singleRunsPending--;
+  }
 });
 
 ipcMain.handle("automation:run-all", async (_event, acheminements) => {
   const queued = tryQueueDuringActiveBatch(acheminements || []);
   if (queued) return queued;
   if (watcherRunning) return { success: false, busy: true, error: WATCHER_BUSY_MSG };
+  if (singleRunsPending > 0) {
+    return {
+      success: false,
+      busy: true,
+      error: "Un LTA est en cours de traitement — relancez « Tout lancer » quand il est terminé.",
+    };
+  }
   return await withBusy(() => runAllAutomationTasks(acheminements || []));
 });
 

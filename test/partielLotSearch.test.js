@@ -131,11 +131,15 @@ function fakePopup({ errorText = "" } = {}) {
 }
 
 /** Runs searchLot with one scripted _parseResults answer per search. */
-async function runSearch({ partiel, answers, errorText }) {
+async function runSearch({ partiel, answers, errorText, swiftairFails = false }) {
   const { page, dates } = fakePopup({ errorText });
   const lookup = new BADRLotLookup(null);
   lookup.popupPage = page;
-  lookup._selectOperateur = async () => {};
+  const operateurs = [];
+  lookup._selectOperateur = async (_q, label) => {
+    if (swiftairFails && /SWIFTAIR/.test(label)) throw new Error("autocomplete vide");
+    operateurs.push(label);
+  };
   const emailFlags = [];
   let i = 0;
   lookup._parseResults = async (_ref, { sendNoResultEmail }) => {
@@ -143,7 +147,7 @@ async function runSearch({ partiel, answers, errorText }) {
     return answers[i++] ?? { isEmpty: true, isPartiel: false, rowCount: 0 };
   };
   const result = await lookup.searchLot("72-74678026", { partiel, emailOnEmpty: true });
-  return { result, searches: i, dates, emailFlags };
+  return { result, searches: i, dates, emailFlags, operateurs };
 }
 
 const single = (serie, cle) => ({
@@ -161,8 +165,8 @@ test("searchLot partiel: one lot per week → 2 lots combined, both weeks search
     partiel: true,
     answers: [single("15466", "Y"), single("15403", "R")],
   });
-  assert.equal(searches, 2);
-  assert.equal(dates.length, 4); // du + au for each week
+  assert.equal(searches, 4); // 2 weeks × (RAM + SWIFTAIR)
+  assert.equal(dates.length, 8); // du + au for each search
   assert.equal(result.rowCount, 2);
   assert.deepEqual(result.partiels.map((l) => `${l.serie} ${l.cle}`), ["15466 Y", "15403 R"]);
   assert.equal(BADRLotLookup.classifyPartielResult(result), "lots_found");
@@ -199,4 +203,35 @@ test("searchLot: BADR refuses the period → clear error, no 30 s timeout", asyn
     }),
     /BADR a refusé la recherche .*E2800009/,
   );
+});
+
+test("searchLot partiel: vol 1 under RAM, vol 2 under SWIFTAIR → both lots", async () => {
+  const { result, operateurs } = await runSearch({
+    partiel: true,
+    // RAM week 1, RAM week 2, SWIFTAIR week 1, SWIFTAIR week 2
+    answers: [single("18804", "G"), empty, single("18503", "T"), empty],
+  });
+  assert.deepEqual(operateurs, ["CIE NATIONALE ROYAL AIR MAROC", "SWIFTAIR MAROC"]);
+  assert.deepEqual(result.partiels.map((l) => `${l.serie} ${l.cle}`), ["18804 G", "18503 T"]);
+  assert.equal(BADRLotLookup.classifyPartielResult(result), "lots_found");
+});
+
+test("searchLot partiel: SWIFTAIR can't be selected → RAM lots kept", async () => {
+  const { result } = await runSearch({
+    partiel: true,
+    answers: [single("18804", "G"), single("18503", "T")],
+    swiftairFails: true,
+  });
+  assert.equal(result.rowCount, 2);
+});
+
+test("searchLot partiel: nothing anywhere → email only on the very last search", async () => {
+  const { emailFlags, result } = await runSearch({ partiel: true, answers: [] });
+  assert.deepEqual(emailFlags, [false, false, false, true]);
+  assert.equal(BADRLotLookup.classifyPartielResult(result), "waiting_manifest");
+});
+
+test("searchLot non-partiel: lot under RAM → SWIFTAIR not searched", async () => {
+  const { operateurs } = await runSearch({ partiel: false, answers: [single("3064", "A")] });
+  assert.deepEqual(operateurs, ["CIE NATIONALE ROYAL AIR MAROC"]);
 });
