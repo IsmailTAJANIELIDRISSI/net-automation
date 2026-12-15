@@ -5,6 +5,44 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-15 — Lancer re-checks only the clicked LTA; Lancer clicks run one after the other
+
+**Problem (log 15/12, 3 LTAs waiting for their manifest):** clicking Lancer on one LTA also re-checked every other waiting LTA, instead of leaving them to their 1 h interval. This happened on two paths:
+- no batch running: after the clicked LTA, `sweepManifestWatchExcept` re-ran all the others ("1 autre(s) LTA(s) en attente également re-vérifiée(s)");
+- during Tout lancer's monitoring: `drainInjectionQueue` called `retryWaitingManifest(force=true)`, forcing every waiting LTA. The clicked one was then checked a **second** time by the queue loop (1ER: checks 13 and 14 in the same pass).
+
+Also, a Lancer click while another single Lancer was running started at once, **in parallel** on the same BADR page. 2EME and 7EME (then 1ER, from the sweep) closed each other's lot-search popup: "Target page, context or browser has been closed".
+
+**Change (`electron/main.js`):**
+- `sweepManifestWatchExcept` is removed. Lancer checks only the clicked LTA.
+- `retryWaitingManifest` loses its `force` param and always respects the interval. `drainInjectionQueue` checks only the queued LTAs (once). A queued LTA still without a manifest is added to `manifestRetry`, so the monitor re-checks it every interval.
+- `automation:run` runs single Lancer clicks one after the other (promise chain). A click during a run logs "en file — lancé dès que le LTA en cours est terminé". `appBusy` is counted from the click, so the background watcher can't slip in between. Tout lancer during a single run answers "busy" instead of running in parallel.
+- `App.jsx`: a "busy" answer shows the backend's message.
+- Unchanged: Tout lancer checks every LTA it's given. The other LTAs are re-checked when their 1 h is up, or when clicked.
+
+**Files changed:** `electron/main.js`, `src/ui/App.jsx`
+
+## 2026-12-15 — Partiel: SWIFTAIR always searched; lots over the LTA → "Merci de rectifier la LTA"
+
+**Problem 1:** for a partiel, the lot search tried SWIFTAIR only when RAM found **no** lot. A vol declared under SWIFTAIR was never found once RAM had another vol of the same LTA.
+
+**Problem 2:** 22EME 13504655-13504656 (12/12). The 3 lots in BADR = 68 colis vs LTA 67, and the app said "en attente du 4ème vol". Any colis difference was read as a missing vol. But another vol can only **add** colis and poids, so an excess never resolves by waiting.
+
+**Change:**
+- `badrLotLookup.searchLot` (partiel only): searches RAM **and** SWIFTAIR, both weeks each (4 searches), and merges the lots. If SWIFTAIR can't be selected, the RAM lots are kept. The "pas encore manifest" email goes out only after the very last search. Non-partiel is unchanged (SWIFTAIR only when RAM is empty).
+- `BADRDumNormalPartiel.classifyLotTotals` (pure, used by Step 5 / the pré-contrôle):
+  - colis short **and** poids short (or LTA poids unknown) → `waiting_vol` "En attente du Nème vol" (message now gives BADR vs LTA and what's missing);
+  - anything **over** the LTA, or colis short while the poids is already complete → new kind `rectification`: "Merci de rectifier la LTA (le nombre de colis / le poids) : la somme des N lots trouvés dans BADR = X colis / Y kg, mais la LTA indique … (écart …)", plus the detail per lot;
+  - colis equal, poids short → "Poids différent", as before. Tolerance is still ±1 kg.
+- `electron/main.js`:
+  - A `rectification` from the pré-contrôle stops the run, also for a single lot. Email "Merci de rectifier la LTA N° … (…)" with the BADR sum, the LTA, the detail per lot and the screenshot. The card badge is "Écart poids".
+  - A `partiel_poids_mismatch` LTA is re-checked on Lancer once its colis or poids on the card differ from the values that were checked (before, it stayed stopped for good).
+  - Bug fixed: `poidsMismatch` from an earlier run was never cleared, so any later error in a partiel run was reported (and emailed) as the old vol/poids mismatch. It is now cleared at the start of each partiel run.
+
+**Tests:** `test/lotTotals.test.js` (new, 9 tests, including the 22EME case). `test/partielLotSearch.test.js` has 4 new SWIFTAIR tests, and the "both weeks" test now expects 4 searches.
+
+**Files changed:** `src/badr/badrLotLookup.js`, `src/badr/badrDumNormalPartiel.js`, `electron/main.js`, `test/lotTotals.test.js`, `test/partielLotSearch.test.js`
+
 ## 2026-12-14 — Partiel annex upload: fields committed (AJAX idle) before the file is sent
 
 **Problem:** FACTURE still not uploaded after the retry fix: attempt 1/3 failed again with no BADR message. BADR saves Type / Référence / Date through its own AJAX calls, and those don't always show the "Traitement en cours…" overlay. The file was sent 0.5 s after the date was picked; if BADR was slower, the file arrived first and was ignored, and the form came back empty. The other BADR app had the same bug and fixed it with `_ensure_annex_fields_committed`.

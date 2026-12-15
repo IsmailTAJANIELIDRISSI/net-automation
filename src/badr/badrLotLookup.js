@@ -274,12 +274,27 @@ class BADRLotLookup {
     log.info("Mode transport = AERIEN(02)");
 
     let lastResult = null;
+    // Partiel: lots of EVERY opérateur. A partiel's vols can be split between
+    // RAM and SWIFTAIR, so both are always searched (not only when RAM is empty).
+    const allPartielLots = [];
 
     for (let opIdx = 0; opIdx < operateurs.length; opIdx++) {
       const op = operateurs[opIdx];
       const isLastOperateur = opIdx === operateurs.length - 1;
 
-      await this._selectOperateur(op.query, op.label);
+      try {
+        await this._selectOperateur(op.query, op.label);
+      } catch (e) {
+        // Partiel with lots already found under RAM: keep them rather than
+        // failing the whole search on the SWIFTAIR fallback.
+        if (partiel && allPartielLots.length) {
+          log.warn(
+            `Opérateur "${op.label}" non sélectionnable (${e.message}) — on garde les lots déjà trouvés`,
+          );
+          break;
+        }
+        throw e;
+      }
       const partielLots = [];
 
       for (let attempt = 0; attempt < windows.length; attempt++) {
@@ -341,7 +356,8 @@ class BADRLotLookup {
             emailOnEmpty &&
             isFinalAttempt &&
             isLastOperateur &&
-            partielLots.length === 0,
+            partielLots.length === 0 &&
+            allPartielLots.length === 0,
           subjectPrefix,
         });
 
@@ -375,16 +391,16 @@ class BADRLotLookup {
         }
       }
 
-      if (partiel && partielLots.length) {
-        const merged = BADRLotLookup.mergeLots(
-          partielLots,
-          normalizedLotReference,
-        );
-        log.info(
-          `Partiel — ${merged.rowCount} lot(s) sur les ${windows.length} semaines`,
-          merged.partiels,
-        );
-        return merged;
+      if (partiel) {
+        allPartielLots.push(...partielLots);
+        if (!isLastOperateur) {
+          log.info(
+            `Partiel — ${partielLots.length} lot(s) sous "${op.label}" — recherche aussi sous "${operateurs[opIdx + 1].label}" (un vol peut y être déclaré)…`,
+          );
+        } else {
+          log.info(`Partiel — ${partielLots.length} lot(s) sous "${op.label}"`);
+        }
+        continue;
       }
 
       if (!isLastOperateur) {
@@ -392,6 +408,18 @@ class BADRLotLookup {
           `Aucun lot pour opérateur "${op.label}" — essai avec "${operateurs[opIdx + 1].label}"…`,
         );
       }
+    }
+
+    if (partiel && allPartielLots.length) {
+      const merged = BADRLotLookup.mergeLots(
+        allPartielLots,
+        normalizedLotReference,
+      );
+      log.info(
+        `Partiel — ${merged.rowCount} lot(s) sur les ${windows.length} semaines (${operateurs.map((o) => o.label).join(" + ")})`,
+        merged.partiels,
+      );
+      return merged;
     }
 
     return lastResult;
