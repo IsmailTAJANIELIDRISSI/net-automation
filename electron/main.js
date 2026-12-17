@@ -75,7 +75,7 @@ let mainWindow = null;
 // to the renderer ("zoom-changed") so the control shows the current percentage.
 // The level is deliberately NOT saved to disk: it lives only for this run of the
 // app (so a dev-HMR reload keeps it), and every app restart starts at DEFAULT_ZOOM.
-const DEFAULT_ZOOM = 0.9; // compact default so tall cards (Lancer) fit
+const DEFAULT_ZOOM = 0.8; // compact default so tall cards (Lancer) fit
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 1.5;
 const ZOOM_STEP = 0.1;
@@ -137,9 +137,7 @@ function createWindow() {
 
   // Re-apply the current in-session zoom on every page load (a dev HMR reload
   // resets Chromium's zoom). Starts at DEFAULT_ZOOM on each app launch.
-  mainWindow.webContents.on("did-finish-load", () =>
-    applyZoom(currentZoom),
-  );
+  mainWindow.webContents.on("did-finish-load", () => applyZoom(currentZoom));
   // Run once the renderer's log listener (preload.js) is attached, so the
   // result also lands in the app's own log pane, not just the terminal/file.
   mainWindow.webContents.once("did-finish-load", () => checkEnvConfig());
@@ -256,11 +254,19 @@ function watchAcheminementsFolder(folderPath) {
       }, 800);
     });
     folderWatcher.on("error", (err) =>
-      sendLog("warn", "Scan", `Surveillance du dossier interrompue: ${err.message}`),
+      sendLog(
+        "warn",
+        "Scan",
+        `Surveillance du dossier interrompue: ${err.message}`,
+      ),
     );
     sendLog("info", "Scan", `Surveillance du dossier activée: ${folderPath}`);
   } catch (err) {
-    sendLog("warn", "Scan", `Impossible de surveiller le dossier: ${err.message}`);
+    sendLog(
+      "warn",
+      "Scan",
+      `Impossible de surveiller le dossier: ${err.message}`,
+    );
   }
 }
 
@@ -312,7 +318,8 @@ function valueRangeError(ach) {
   const limits = VALUE_RANGE_LIMITS[currency];
   if (!limits) return null;
   const raw = ach?.totalValue;
-  if (raw === undefined || raw === null || String(raw).trim() === "") return null;
+  if (raw === undefined || raw === null || String(raw).trim() === "")
+    return null;
   const value = Number(String(raw).replace(/\s/g, "").replace(",", "."));
   if (!Number.isFinite(value)) return null;
   if (value >= limits.min && value <= limits.max) return null;
@@ -538,7 +545,11 @@ async function manifestWatchTick() {
     try {
       await badrKeepAliveOnce();
     } catch (err) {
-      sendLog("warn", "BADR", `Keepalive BADR (attente manifeste) échoué: ${err.message}`);
+      sendLog(
+        "warn",
+        "BADR",
+        `Keepalive BADR (attente manifeste) échoué: ${err.message}`,
+      );
     }
 
     // 2. Keep Portnet alive — only if a non-partiel LTA will need it on submit.
@@ -564,7 +575,11 @@ async function manifestWatchTick() {
           ach.partiel ? runPartielDumFlow(ach) : runAutomationTask(ach),
         );
       } catch (err) {
-        sendLog("error", "Automation", `Re-vérification "${ach.id}" échouée: ${err.message}`);
+        sendLog(
+          "error",
+          "Automation",
+          `Re-vérification "${ach.id}" échouée: ${err.message}`,
+        );
       } finally {
         watcherRunning = false;
       }
@@ -1109,7 +1124,11 @@ async function prepareLotAndWeightCheck(acheminement) {
 
       // Screenshot the préapurement lots section → Downloads, then email it.
       const notifyWeightMismatch = async (kind) => {
-        const shotPath = await captureBadrPreapShot(badrConn.page, resolvedRef, folderPath);
+        const shotPath = await captureBadrPreapShot(
+          badrConn.page,
+          resolvedRef,
+          folderPath,
+        );
         if (shotPath) {
           sendLog(
             "info",
@@ -1119,9 +1138,9 @@ async function prepareLotAndWeightCheck(acheminement) {
         }
         await sendNotification({
           subject: subjectWithOrdinal(
-          id,
-          `Le poids trouvé dans le système BADR est différent du poids du manifeste / MAWB — LTA N° ${resolvedRef}`,
-        ),
+            id,
+            `Le poids trouvé dans le système BADR est différent du poids du manifeste / MAWB — LTA N° ${resolvedRef}`,
+          ),
           text:
             `Bonjour,\n\n` +
             `Merci de régler le poids de la LTA N° ${resolvedRef} (écart ${kind}).\n\n` +
@@ -1548,13 +1567,21 @@ async function monitorPendingPortnetRequests(
     for (const ach of manifestRetry) {
       // Folder deleted from disk → stop re-checking it (no BADR lookup, no email).
       if (!fs.existsSync(ach.folderPath)) {
-        sendLog("info", "BADR", `"${ach.id}": dossier supprimé — retiré du suivi.`);
+        sendLog(
+          "info",
+          "BADR",
+          `"${ach.id}": dossier supprimé — retiré du suivi.`,
+        );
         sendProgress(ach.id, "deleted");
         continue; // drop from the retry list
       }
       const st = getAutomationState(ach.folderPath);
       // Progressed already (e.g. picked up elsewhere) → don't retry.
-      if (st?.badrRef || st?.phase === "badr_done" || st?.phase === "partiel_done") {
+      if (
+        st?.badrRef ||
+        st?.phase === "badr_done" ||
+        st?.phase === "partiel_done"
+      ) {
         continue;
       }
       if (st?.portnetRef) {
@@ -1565,11 +1592,7 @@ async function monitorPendingPortnetRequests(
         stillWaiting.push(ach); // interval not elapsed since last check — wait, no BADR work
         continue;
       }
-      sendLog(
-        "info",
-        "BADR",
-        `Vérification manifeste pour "${ach.id}"…`,
-      );
+      sendLog("info", "BADR", `Vérification manifeste pour "${ach.id}"…`);
       let r;
       try {
         r = await runAutomationTask(ach, {
@@ -1577,7 +1600,11 @@ async function monitorPendingPortnetRequests(
           sharedPortnetPage: portnetPage,
         });
       } catch (e) {
-        sendLog("error", "Automation", `Nouvelle tentative "${ach.id}" échouée: ${e.message}`);
+        sendLog(
+          "error",
+          "Automation",
+          `Nouvelle tentative "${ach.id}" échouée: ${e.message}`,
+        );
         stillWaiting.push(ach); // transient — keep retrying
         continue;
       }
@@ -1590,7 +1617,11 @@ async function monitorPendingPortnetRequests(
         if (s2?.portnetRef && !s2.badrRef) {
           pending.set(ach.id, ach);
           submitted++;
-          sendLog("info", "Automation", `Manifeste prêt — "${ach.id}" soumis à Portnet, ajouté au suivi.`);
+          sendLog(
+            "info",
+            "Automation",
+            `Manifeste prêt — "${ach.id}" soumis à Portnet, ajouté au suivi.`,
+          );
         }
       }
       // else: partiel handled, or a genuine error → drop from the retry list.
@@ -1633,20 +1664,32 @@ async function monitorPendingPortnetRequests(
         // retry the submit; just resume monitoring its Portnet status.
         if (!pending.has(id)) pending.set(id, ach);
         sendProgress(id, "monitoring-portnet", { portnetRef: st.portnetRef });
-        sendLog("info", "Automation", `"${id}": déjà soumis puis en erreur — reprise du suivi Portnet.`);
+        sendLog(
+          "info",
+          "Automation",
+          `"${id}": déjà soumis puis en erreur — reprise du suivi Portnet.`,
+        );
         continue;
       }
       // Any other error (BADR/partiel failure before submission) falls through and
       // is retried below, exactly like the per-card "Réessayer".
       if (ach.refMismatch && !ach.manifestRef) {
-        sendLog("warn", "Automation", `"${id}": référence manifeste/MAWB incohérente — ignoré.`);
+        sendLog(
+          "warn",
+          "Automation",
+          `"${id}": référence manifeste/MAWB incohérente — ignoré.`,
+        );
         continue;
       }
       if (ach.mawbMismatch) {
         sendLog("warn", "Automation", `"${id}": ${ach.mawbMismatch} — ignoré.`);
         continue;
       }
-      sendLog("info", "Automation", `Traitement du LTA "${id}" ajouté au suivi en cours…`);
+      sendLog(
+        "info",
+        "Automation",
+        `Traitement du LTA "${id}" ajouté au suivi en cours…`,
+      );
       try {
         // User explicitly clicked Lancer/Tout lancer (queued here because a batch
         // was already running) — re-check the manifest now, don't wait out the interval.
@@ -1666,11 +1709,19 @@ async function monitorPendingPortnetRequests(
           if (s2?.portnetRef && !s2.badrRef) {
             pending.set(id, ach);
             submitted++;
-            sendLog("info", "Automation", `"${id}" soumis à Portnet — ajouté au suivi.`);
+            sendLog(
+              "info",
+              "Automation",
+              `"${id}" soumis à Portnet — ajouté au suivi.`,
+            );
           }
         }
       } catch (e) {
-        sendLog("error", "Automation", `Traitement de "${id}" échoué: ${e.message}`);
+        sendLog(
+          "error",
+          "Automation",
+          `Traitement de "${id}" échoué: ${e.message}`,
+        );
       }
     }
     return submitted;
@@ -1790,7 +1841,11 @@ async function monitorPendingPortnetRequests(
       for (const ach of pending.values()) {
         // Folder deleted from disk → stop polling it.
         if (!fs.existsSync(ach.folderPath)) {
-          sendLog("info", "Portnet", `"${ach.id}": dossier supprimé — suivi arrêté.`);
+          sendLog(
+            "info",
+            "Portnet",
+            `"${ach.id}": dossier supprimé — suivi arrêté.`,
+          );
           sendProgress(ach.id, "deleted");
           pending.delete(ach.id);
           continue;
@@ -2178,10 +2233,13 @@ async function runPartielDumFlow(acheminement) {
     // card: once they differ from the values that were checked, re-check.
     const pm = checkpoint.poidsMismatch || {};
     const nowNbr = parseInt(String(acheminement.nombreContenant || "0"), 10);
-    const nowPoids = parseFloat(String(acheminement.poidTotal || "0").replace(",", "."));
+    const nowPoids = parseFloat(
+      String(acheminement.poidTotal || "0").replace(",", "."),
+    );
     const rectified =
       (pm.expectedNbr != null && nowNbr !== pm.expectedNbr) ||
-      (pm.expectedPoids != null && Math.abs(nowPoids - pm.expectedPoids) > 0.001);
+      (pm.expectedPoids != null &&
+        Math.abs(nowPoids - pm.expectedPoids) > 0.001);
     if (!rectified) {
       sendProgress(id, "weight-mismatch");
       return { success: false, error: checkpoint.errorMessage };
@@ -2195,7 +2253,10 @@ async function runPartielDumFlow(acheminement) {
   // A mismatch left by an earlier run (waiting vol / poids) must not be taken
   // for this run's result: the catch below reads `poidsMismatch` to decide the
   // email and the badge.
-  if (checkpoint?.poidsMismatch || checkpoint?.phase === "partiel_poids_mismatch") {
+  if (
+    checkpoint?.poidsMismatch ||
+    checkpoint?.phase === "partiel_poids_mismatch"
+  ) {
     updateAutomationState(folderPath, {
       poidsMismatch: null,
       errorMessage: null,
@@ -2265,9 +2326,7 @@ async function runPartielDumFlow(acheminement) {
         (acheminement.partiels || []).find((p) => p?.lieu)?.lieu ||
         "",
     ).trim();
-    const parsed = typedSeqs.map((s) =>
-      s.match(/^0*(\d+)\s*-?\s*([A-Za-z])$/),
-    );
+    const parsed = typedSeqs.map((s) => s.match(/^0*(\d+)\s*-?\s*([A-Za-z])$/));
     let error = null;
     if (typedSeqs.some((s) => !s)) {
       error = `Séquences incomplètes (${typedSeqs.filter(Boolean).length}/${typedSeqs.length}) — remplissez-les toutes ou laissez-les toutes vides.`;
@@ -2443,9 +2502,17 @@ async function runPartielDumFlow(acheminement) {
     if (!keptPrecheck) {
       try {
         await badrConn.navigateToAccueil({ force: true });
-        sendLog("info", "BADR", `"${id}" — retour à l'Accueil BADR (fin du pré-contrôle).`);
+        sendLog(
+          "info",
+          "BADR",
+          `"${id}" — retour à l'Accueil BADR (fin du pré-contrôle).`,
+        );
       } catch (navErr) {
-        sendLog("warn", "BADR", `"${id}" — retour à l'Accueil échoué: ${navErr.message}`);
+        sendLog(
+          "warn",
+          "BADR",
+          `"${id}" — retour à l'Accueil échoué: ${navErr.message}`,
+        );
       }
     }
     if (preMismatch) {
@@ -2553,7 +2620,11 @@ async function runPartielDumFlow(acheminement) {
         sendProgress(id, "partiel-waiting-lots", {
           nextVol: st.poidsMismatch.nextVol,
         });
-        return { success: false, skipped: true, reason: "partiel_waiting_lots" };
+        return {
+          success: false,
+          skipped: true,
+          reason: "partiel_waiting_lots",
+        };
       }
       sendLog(
         "warn",
@@ -3039,9 +3110,13 @@ async function notifyPartielPoidsMismatch(id, acheminement, state) {
     }).catch(() => {});
   } else if (pm.kind === "rectification") {
     const kg = (v) => `${+Number(v || 0).toFixed(2)} kg`;
-    const fields = (pm.fields || []).join(" et ") || "le poids et/ou le nombre de colis";
+    const fields =
+      (pm.fields || []).join(" et ") || "le poids et/ou le nombre de colis";
     const lotLines = (pm.lots || [])
-      .map((l) => `  - Lot ${l.serie}${l.cle ? ` ${l.cle}` : ""} : ${l.nbr} colis / ${kg(l.poids)}`)
+      .map(
+        (l) =>
+          `  - Lot ${l.serie}${l.cle ? ` ${l.cle}` : ""} : ${l.nbr} colis / ${kg(l.poids)}`,
+      )
       .join("\n");
     await sendNotification({
       subject: subjectWithOrdinal(
@@ -3116,339 +3191,332 @@ function computeMawbVsManifestMismatch({
 // ── Scan ONE subfolder into an acheminement object. Extracted so the monitor can
 // rescan a single newly-added LTA folder mid-run (not just via the folder:scan IPC).
 async function scanSingleAcheminement(rootFolderPath, entryName) {
-    const entry = { name: entryName };
-    const dirPath = path.join(rootFolderPath, entry.name);
-    const files = fs
-      .readdirSync(dirPath)
-      .filter((f) => f.toLowerCase().endsWith(".pdf"));
+  const entry = { name: entryName };
+  const dirPath = path.join(rootFolderPath, entry.name);
+  const files = fs
+    .readdirSync(dirPath)
+    .filter((f) => f.toLowerCase().endsWith(".pdf"));
 
-    const mawb = pickMawbPdf(files);
-    const mawbRef = mawb ? extractLotReferenceFromFilename(mawb) || null : null;
-    const manifeste = pickManifestPdf(files);
-    const manifesteRef = manifeste
-      ? extractLotReferenceFromFilename(manifeste) || null
-      : null;
+  const mawb = pickMawbPdf(files);
+  const mawbRef = mawb ? extractLotReferenceFromFilename(mawb) || null : null;
+  const manifeste = pickManifestPdf(files);
+  const manifesteRef = manifeste
+    ? extractLotReferenceFromFilename(manifeste) || null
+    : null;
 
-    let manifestPdfExtract = null;
-    if (manifeste) {
-      const manifestPath = path.join(dirPath, manifeste);
-      try {
-        manifestPdfExtract =
-          await extractManifestMetricsFromPdfFile(manifestPath);
-        if (manifestPdfExtract?.ok) {
-          const bits = [
-            manifestPdfExtract.refNumber &&
-              `réf ${manifestPdfExtract.refNumber}`,
-            manifestPdfExtract.nombreContenant &&
-              `${manifestPdfExtract.nombreContenant} colis`,
-            manifestPdfExtract.poidTotal &&
-              `${manifestPdfExtract.poidTotal} kg`,
-            manifestPdfExtract.currency &&
-              `devise ${manifestPdfExtract.currency}`,
-            manifestPdfExtract.totalValue &&
-              `valeur ${manifestPdfExtract.totalValue}`,
-            manifestPdfExtract.qteFacturee &&
-              `qteFacturée ${manifestPdfExtract.qteFacturee}`,
-            manifestPdfExtract._source && `(via ${manifestPdfExtract._source})`,
-          ]
-            .filter(Boolean)
-            .join(", ");
-          sendLog(
-            "info",
-            "Manifeste",
-            `[${entry.name}] PDF "${manifeste}" — extrait${bits ? `: ${bits}` : ""}`,
-          );
-          if (!manifestPdfExtract.totalValue) {
-            sendLog(
-              "warn",
-              "Manifeste",
-              `[${entry.name}] Valeur totale (2ᵉ des trois totaux en bas du tableau) absente du texte PDF — saisie manuelle ou PDF image uniquement.`,
-            );
-          }
-        } else {
-          const errDetails = manifestPdfExtract?.error || "inconnu";
-          const hint = errDetails.includes("Invalid PDF")
-            ? " — le fichier PDF a une structure non supportée par le lecteur intégré"
-            : errDetails === "no_manifest_header_match"
-              ? " — le PDF est lisible mais ne contient pas l’en-tête MAWB/Pcs/kg attendu"
-              : errDetails === "gemini_vision_all_models_failed"
-                ? " — PDF illisible et Vision Gemini a aussi échoué"
-                : "";
+  let manifestPdfExtract = null;
+  if (manifeste) {
+    const manifestPath = path.join(dirPath, manifeste);
+    try {
+      manifestPdfExtract =
+        await extractManifestMetricsFromPdfFile(manifestPath);
+      if (manifestPdfExtract?.ok) {
+        const bits = [
+          manifestPdfExtract.refNumber && `réf ${manifestPdfExtract.refNumber}`,
+          manifestPdfExtract.nombreContenant &&
+            `${manifestPdfExtract.nombreContenant} colis`,
+          manifestPdfExtract.poidTotal && `${manifestPdfExtract.poidTotal} kg`,
+          manifestPdfExtract.currency &&
+            `devise ${manifestPdfExtract.currency}`,
+          manifestPdfExtract.totalValue &&
+            `valeur ${manifestPdfExtract.totalValue}`,
+          manifestPdfExtract.qteFacturee &&
+            `qteFacturée ${manifestPdfExtract.qteFacturee}`,
+          manifestPdfExtract._source && `(via ${manifestPdfExtract._source})`,
+        ]
+          .filter(Boolean)
+          .join(", ");
+        sendLog(
+          "info",
+          "Manifeste",
+          `[${entry.name}] PDF "${manifeste}" — extrait${bits ? `: ${bits}` : ""}`,
+        );
+        if (!manifestPdfExtract.totalValue) {
           sendLog(
             "warn",
             "Manifeste",
-            `[${entry.name}] PDF "${manifeste}" — pas d’en-tête exploitable (${errDetails})${hint}`,
+            `[${entry.name}] Valeur totale (2ᵉ des trois totaux en bas du tableau) absente du texte PDF — saisie manuelle ou PDF image uniquement.`,
           );
         }
-      } catch (e) {
-        manifestPdfExtract = { ok: false, error: String(e?.message || e) };
+      } else {
+        const errDetails = manifestPdfExtract?.error || "inconnu";
+        const hint = errDetails.includes("Invalid PDF")
+          ? " — le fichier PDF a une structure non supportée par le lecteur intégré"
+          : errDetails === "no_manifest_header_match"
+            ? " — le PDF est lisible mais ne contient pas l’en-tête MAWB/Pcs/kg attendu"
+            : errDetails === "gemini_vision_all_models_failed"
+              ? " — PDF illisible et Vision Gemini a aussi échoué"
+              : "";
         sendLog(
-          "error",
+          "warn",
           "Manifeste",
-          `[${entry.name}] lecture PDF échouée: ${manifestPdfExtract.error}`,
+          `[${entry.name}] PDF "${manifeste}" — pas d’en-tête exploitable (${errDetails})${hint}`,
         );
       }
+    } catch (e) {
+      manifestPdfExtract = { ok: false, error: String(e?.message || e) };
+      sendLog(
+        "error",
+        "Manifeste",
+        `[${entry.name}] lecture PDF échouée: ${manifestPdfExtract.error}`,
+      );
     }
+  }
 
-    if (
-      manifestPdfExtract &&
-      !manifestPdfExtract.ok &&
-      mawb &&
-      mawb !== manifeste
-    ) {
-      try {
-        const mawbPath = path.join(dirPath, mawb);
-        const fromMawb = await extractManifestMetricsFromPdfFile(mawbPath);
-        if (fromMawb.ok) {
-          manifestPdfExtract = fromMawb;
+  if (
+    manifestPdfExtract &&
+    !manifestPdfExtract.ok &&
+    mawb &&
+    mawb !== manifeste
+  ) {
+    try {
+      const mawbPath = path.join(dirPath, mawb);
+      const fromMawb = await extractManifestMetricsFromPdfFile(mawbPath);
+      if (fromMawb.ok) {
+        manifestPdfExtract = fromMawb;
+        sendLog(
+          "info",
+          "Manifeste",
+          `[${entry.name}] en-tête lu depuis le PDF MAWB "${mawb}" (le manifeste seul n’a pas de texte exploitable)`,
+        );
+      }
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  let refNumber = mawbRef || manifesteRef || "";
+  if (manifestPdfExtract?.ok && manifestPdfExtract.refNumber) {
+    refNumber =
+      refNumber || normalizeLotReference(manifestPdfExtract.refNumber) || "";
+  }
+
+  // ── Auto-extract shipper name from MAWB PDF (partiel LTAs) ──────────
+  const savedForShipper = readAcheminementFile(dirPath);
+  // Extract MAWB metrics for ANY LTA with a MAWB (pieces/weight are cross-checked
+  // against the manifest for all LTAs). Shipper/currency/fret are also captured —
+  // only used for partiels, but the single Vision call returns them anyway.
+  //
+  // Runs ONCE per folder (mawbExtracted flag). Auto re-scans (folder watcher /
+  // "Actualiser") must NOT re-extract — that overwrote the operator's verified
+  // partiel fields (shipperName, qteFacturee, mawbCurrency, fretValue). A fresh
+  // extraction is only triggered explicitly via the per-card "Rescan" button
+  // (acheminement:rescan-mawb, which clears mawbExtracted). `forceReextract`
+  // is set by that IPC path.
+  if (
+    mawb &&
+    !savedForShipper.mawbExtracted &&
+    (savedForShipper.mawbNbrPieces == null ||
+      savedForShipper.mawbGrossWeight == null ||
+      (savedForShipper.partiel && !savedForShipper.shipperName))
+  ) {
+    try {
+      const mawbPath = path.join(dirPath, mawb);
+      const knowCompaniesPath = path.join(
+        __dirname,
+        "..",
+        "known_companies.json",
+      );
+      sendLog(
+        "info",
+        "MAWB",
+        `[${entry.name}] Extraction expéditeur depuis: ${mawb}`,
+      );
+      const meta = await extractMawbMeta(mawbPath, knowCompaniesPath, (msg) =>
+        sendLog("info", "MAWB", `[${entry.name}] ${msg}`),
+      );
+      if (
+        meta.shipperName ||
+        meta.mawbCurrency ||
+        meta.fretValue ||
+        meta.nbrPieces ||
+        meta.grossWeight ||
+        meta.aliexpress ||
+        meta.issuingAgent
+      ) {
+        // Persist back so it shows up on next scan. Never overwrite a field the
+        // operator has explicitly edited (edit-tracking) — the "Rescan" button
+        // clears those flags first when a forced re-extraction IS wanted.
+        const current = readAcheminementFile(dirPath);
+        const patch = { mawbExtracted: true };
+        if (meta.shipperName && !userEdited(current, "shipperName")) {
+          patch.shipperName = meta.shipperName;
+          savedForShipper.shipperName = meta.shipperName;
+        }
+        if (meta.mawbCurrency && !userEdited(current, "mawbCurrency"))
+          patch.mawbCurrency = meta.mawbCurrency;
+        // Freight: only auto-fill when the Total Prepaid was confidently
+        // reconciled (printed total ≈ sum of charges). Otherwise leave it empty
+        // and flag it — a partiel LTA then can't run until it's filled manually.
+        if (
+          meta.fretValue &&
+          meta.fretConfident &&
+          !userEdited(current, "fretValue")
+        ) {
+          patch.fretValue = meta.fretValue;
+          patch.fretUncertain = false;
+        } else if (!userEdited(current, "fretValue")) {
+          patch.fretUncertain = !meta.fretConfident;
+        }
+        // MAWB pieces/weight — used to cross-check against the manifest.
+        if (meta.nbrPieces != null) patch.mawbNbrPieces = meta.nbrPieces;
+        if (meta.grossWeight != null) patch.mawbGrossWeight = meta.grossWeight;
+        // "Issuing Carrier's Agent Name and City" (distinct MAWB field) + the
+        // AliExpress (AE) flag derived from it — the operator must verify the
+        // declared value before submitting to customs.
+        if (meta.issuingAgent) patch.issuingAgent = meta.issuingAgent;
+        patch.isAliExpress = !!meta.aliexpress;
+        patch.aliexpressAgent = meta.aliexpressAgent || null;
+        if (meta.aliexpress) {
           sendLog(
-            "info",
-            "Manifeste",
-            `[${entry.name}] en-tête lu depuis le PDF MAWB "${mawb}" (le manifeste seul n’a pas de texte exploitable)`,
+            "warn",
+            "MAWB",
+            `[${entry.name}] ⚠ AWB AliExpress (AE) détecté — agent transitaire "${meta.issuingAgent || meta.aliexpressAgent}" — vérifier la valeur totale avant de lancer.`,
           );
         }
-      } catch (e) {
-        /* ignore */
-      }
-    }
-
-    let refNumber = mawbRef || manifesteRef || "";
-    if (manifestPdfExtract?.ok && manifestPdfExtract.refNumber) {
-      refNumber =
-        refNumber || normalizeLotReference(manifestPdfExtract.refNumber) || "";
-    }
-
-    // ── Auto-extract shipper name from MAWB PDF (partiel LTAs) ──────────
-    const savedForShipper = readAcheminementFile(dirPath);
-    // Extract MAWB metrics for ANY LTA with a MAWB (pieces/weight are cross-checked
-    // against the manifest for all LTAs). Shipper/currency/fret are also captured —
-    // only used for partiels, but the single Vision call returns them anyway.
-    //
-    // Runs ONCE per folder (mawbExtracted flag). Auto re-scans (folder watcher /
-    // "Actualiser") must NOT re-extract — that overwrote the operator's verified
-    // partiel fields (shipperName, qteFacturee, mawbCurrency, fretValue). A fresh
-    // extraction is only triggered explicitly via the per-card "Rescan" button
-    // (acheminement:rescan-mawb, which clears mawbExtracted). `forceReextract`
-    // is set by that IPC path.
-    if (
-      mawb &&
-      !savedForShipper.mawbExtracted &&
-      (savedForShipper.mawbNbrPieces == null ||
-        savedForShipper.mawbGrossWeight == null ||
-        (savedForShipper.partiel && !savedForShipper.shipperName))
-    ) {
-      try {
-        const mawbPath = path.join(dirPath, mawb);
-        const knowCompaniesPath = path.join(
-          __dirname,
-          "..",
-          "known_companies.json",
-        );
+        writeAcheminementFile(dirPath, { ...current, ...patch });
         sendLog(
           "info",
           "MAWB",
-          `[${entry.name}] Extraction expéditeur depuis: ${mawb}`,
+          `[${entry.name}] ✓ Extrait: expéditeur="${meta.shipperName}" devise=${meta.mawbCurrency} fret=${meta.fretValue ?? "—"} (confiance=${meta.fretConfident}) colis=${meta.nbrPieces} poids=${meta.grossWeight}`,
         );
-        const meta = await extractMawbMeta(mawbPath, knowCompaniesPath, (msg) =>
-          sendLog("info", "MAWB", `[${entry.name}] ${msg}`),
-        );
-        if (
-          meta.shipperName ||
-          meta.mawbCurrency ||
-          meta.fretValue ||
-          meta.nbrPieces ||
-          meta.grossWeight ||
-          meta.aliexpress ||
-          meta.issuingAgent
-        ) {
-          // Persist back so it shows up on next scan. Never overwrite a field the
-          // operator has explicitly edited (edit-tracking) — the "Rescan" button
-          // clears those flags first when a forced re-extraction IS wanted.
-          const current = readAcheminementFile(dirPath);
-          const patch = { mawbExtracted: true };
-          if (meta.shipperName && !userEdited(current, "shipperName")) {
-            patch.shipperName = meta.shipperName;
-            savedForShipper.shipperName = meta.shipperName;
-          }
-          if (meta.mawbCurrency && !userEdited(current, "mawbCurrency"))
-            patch.mawbCurrency = meta.mawbCurrency;
-          // Freight: only auto-fill when the Total Prepaid was confidently
-          // reconciled (printed total ≈ sum of charges). Otherwise leave it empty
-          // and flag it — a partiel LTA then can't run until it's filled manually.
-          if (
-            meta.fretValue &&
-            meta.fretConfident &&
-            !userEdited(current, "fretValue")
-          ) {
-            patch.fretValue = meta.fretValue;
-            patch.fretUncertain = false;
-          } else if (!userEdited(current, "fretValue")) {
-            patch.fretUncertain = !meta.fretConfident;
-          }
-          // MAWB pieces/weight — used to cross-check against the manifest.
-          if (meta.nbrPieces != null) patch.mawbNbrPieces = meta.nbrPieces;
-          if (meta.grossWeight != null)
-            patch.mawbGrossWeight = meta.grossWeight;
-          // "Issuing Carrier's Agent Name and City" (distinct MAWB field) + the
-          // AliExpress (AE) flag derived from it — the operator must verify the
-          // declared value before submitting to customs.
-          if (meta.issuingAgent) patch.issuingAgent = meta.issuingAgent;
-          patch.isAliExpress = !!meta.aliexpress;
-          patch.aliexpressAgent = meta.aliexpressAgent || null;
-          if (meta.aliexpress) {
-            sendLog(
-              "warn",
-              "MAWB",
-              `[${entry.name}] ⚠ AWB AliExpress (AE) détecté — agent transitaire "${meta.issuingAgent || meta.aliexpressAgent}" — vérifier la valeur totale avant de lancer.`,
-            );
-          }
-          writeAcheminementFile(dirPath, { ...current, ...patch });
-          sendLog(
-            "info",
-            "MAWB",
-            `[${entry.name}] ✓ Extrait: expéditeur="${meta.shipperName}" devise=${meta.mawbCurrency} fret=${meta.fretValue ?? "—"} (confiance=${meta.fretConfident}) colis=${meta.nbrPieces} poids=${meta.grossWeight}`,
-          );
-        } else {
-          // No usable data — still mark as extracted so auto re-scans don't retry
-          // every cycle (operator fills manually, or forces via "Rescan").
-          const current = readAcheminementFile(dirPath);
-          writeAcheminementFile(dirPath, { ...current, mawbExtracted: true });
-          sendLog(
-            "warn",
-            "MAWB",
-            `[${entry.name}] Extraction retournée null — aucun expéditeur trouvé`,
-          );
-        }
-      } catch (e) {
+      } else {
+        // No usable data — still mark as extracted so auto re-scans don't retry
+        // every cycle (operator fills manually, or forces via "Rescan").
+        const current = readAcheminementFile(dirPath);
+        writeAcheminementFile(dirPath, { ...current, mawbExtracted: true });
         sendLog(
           "warn",
           "MAWB",
-          `[${entry.name}] Extraction expéditeur échouée: ${e.message}`,
+          `[${entry.name}] Extraction retournée null — aucun expéditeur trouvé`,
         );
       }
+    } catch (e) {
+      sendLog(
+        "warn",
+        "MAWB",
+        `[${entry.name}] Extraction expéditeur échouée: ${e.message}`,
+      );
     }
+  }
 
-    const filenameMismatch = !!(
-      mawbRef &&
-      manifesteRef &&
-      mawbRef !== manifesteRef
-    );
-    const pdfVsFilenameMismatch = !!(
-      manifestPdfExtract?.ok &&
-      manifestPdfExtract.refNumber &&
-      refNumber &&
-      normalizeLotReference(manifestPdfExtract.refNumber) !==
-        normalizeLotReference(refNumber)
-    );
-    const refMismatch = filenameMismatch || pdfVsFilenameMismatch;
+  const filenameMismatch = !!(
+    mawbRef &&
+    manifesteRef &&
+    mawbRef !== manifesteRef
+  );
+  const pdfVsFilenameMismatch = !!(
+    manifestPdfExtract?.ok &&
+    manifestPdfExtract.refNumber &&
+    refNumber &&
+    normalizeLotReference(manifestPdfExtract.refNumber) !==
+      normalizeLotReference(refNumber)
+  );
+  const refMismatch = filenameMismatch || pdfVsFilenameMismatch;
 
-    const saved = readAcheminementFile(dirPath);
+  const saved = readAcheminementFile(dirPath);
 
-    // Scellés may be encoded in the folder name ("… 1234567-1234568"). Use them
-    // to fill empty scellés, and PERSIST so downstream readers (notably the
-    // partiel declare-scellés handler, which reads acheminement.json) see them.
-    // A value already saved (e.g. a manual edit) is kept — folder name only fills
-    // gaps. If the name has no numbers, scellés stay empty for manual entry.
-    const folderScelles = parseScellesFromFolderName(entry.name);
-    let scellesChanged = false;
-    if (!saved.scelle1 && folderScelles.scelle1) {
-      saved.scelle1 = folderScelles.scelle1;
-      scellesChanged = true;
-    }
-    if (!saved.scelle2 && folderScelles.scelle2) {
-      saved.scelle2 = folderScelles.scelle2;
-      scellesChanged = true;
-    }
-    if (scellesChanged) writeAcheminementFile(dirPath, saved);
+  // Scellés may be encoded in the folder name ("… 1234567-1234568"). Use them
+  // to fill empty scellés, and PERSIST so downstream readers (notably the
+  // partiel declare-scellés handler, which reads acheminement.json) see them.
+  // A value already saved (e.g. a manual edit) is kept — folder name only fills
+  // gaps. If the name has no numbers, scellés stay empty for manual entry.
+  const folderScelles = parseScellesFromFolderName(entry.name);
+  let scellesChanged = false;
+  if (!saved.scelle1 && folderScelles.scelle1) {
+    saved.scelle1 = folderScelles.scelle1;
+    scellesChanged = true;
+  }
+  if (!saved.scelle2 && folderScelles.scelle2) {
+    saved.scelle2 = folderScelles.scelle2;
+    scellesChanged = true;
+  }
+  if (scellesChanged) writeAcheminementFile(dirPath, saved);
 
-    const mergedNombre = pickSavedOrExtracted(
-      saved.nombreContenant,
-      manifestPdfExtract?.ok ? manifestPdfExtract.nombreContenant : null,
-      "",
-    );
-    const mergedPoids = pickSavedOrExtracted(
-      saved.poidTotal,
-      manifestPdfExtract?.ok ? manifestPdfExtract.poidTotal : null,
-      "",
-    );
-    // Currency & totalValue: the PDF extraction is the source of truth and wins
-    // over the saved value — UNLESS the operator explicitly edited the field, in
-    // which case their value is preserved (survives a folder re-open).
-    const mergedCurrency = userEdited(saved, "currency")
-      ? String(saved.currency || "").trim() || "MAD"
-      : pickSavedOrExtracted(
-          manifestPdfExtract?.ok ? manifestPdfExtract.currency : null,
-          saved.currency,
-          "MAD",
-        );
-    const mergedTotalValue = userEdited(saved, "totalValue")
-      ? String(saved.totalValue ?? "")
-      : pickSavedOrExtracted(
-          manifestPdfExtract?.ok ? manifestPdfExtract.totalValue : null,
-          saved.totalValue,
-          "",
-        );
-    const mawbCheck = computeMawbVsManifestMismatch({
-      manifestNbr: mergedNombre,
-      manifestPoids: mergedPoids,
-      mawbNbr: saved.mawbNbrPieces,
-      mawbPoids: saved.mawbGrossWeight,
-    });
-
-    return {
-      id: entry.name,
-      name: entry.name,
-      folderPath: dirPath,
-      manifeste,
-      mawb,
-      refNumber,
-      refMismatch,
-      manifestPdfExtract,
-      files,
-      scelle1: saved.scelle1 ?? "",
-      scelle2: saved.scelle2 ?? "",
-      nombreContenant: mergedNombre,
-      poidTotal: mergedPoids,
-      sequenceNumber: saved.sequenceNumber ?? "",
-      lieuChargement: saved.lieuChargement ?? "",
-      currency: mergedCurrency,
-      totalValue: mergedTotalValue,
-      valueRangeAck: saved.valueRangeAck ?? false,
-      valueConfirmed: saved.valueConfirmed ?? null,
-      fretConfirmed: saved.fretConfirmed ?? null,
-      shipperConfirmed: saved.shipperConfirmed ?? null,
-      qteConfirmed: saved.qteConfirmed ?? null,
-      _editedFields: Array.isArray(saved._editedFields)
-        ? saved._editedFields
-        : [],
-      partiel: saved.partiel ?? false,
-      manifestRef: saved.manifestRef ?? "",
-      shipperName: saved.shipperName ?? "",
-      fretValue: saved.fretValue ?? "",
-      mawbCurrency: saved.mawbCurrency ?? "",
-      qteFacturee: pickSavedOrExtracted(
-        saved.qteFacturee,
-        manifestPdfExtract?.ok ? manifestPdfExtract.qteFacturee : null,
+  const mergedNombre = pickSavedOrExtracted(
+    saved.nombreContenant,
+    manifestPdfExtract?.ok ? manifestPdfExtract.nombreContenant : null,
+    "",
+  );
+  const mergedPoids = pickSavedOrExtracted(
+    saved.poidTotal,
+    manifestPdfExtract?.ok ? manifestPdfExtract.poidTotal : null,
+    "",
+  );
+  // Currency & totalValue: the PDF extraction is the source of truth and wins
+  // over the saved value — UNLESS the operator explicitly edited the field, in
+  // which case their value is preserved (survives a folder re-open).
+  const mergedCurrency = userEdited(saved, "currency")
+    ? String(saved.currency || "").trim() || "MAD"
+    : pickSavedOrExtracted(
+        manifestPdfExtract?.ok ? manifestPdfExtract.currency : null,
+        saved.currency,
+        "MAD",
+      );
+  const mergedTotalValue = userEdited(saved, "totalValue")
+    ? String(saved.totalValue ?? "")
+    : pickSavedOrExtracted(
+        manifestPdfExtract?.ok ? manifestPdfExtract.totalValue : null,
+        saved.totalValue,
         "",
-      ),
-      partiels: saved.partiels ?? null,
-      partielSequences: saved.partielSequences ?? null,
-      mawbNbrPieces: saved.mawbNbrPieces ?? null,
-      mawbGrossWeight: saved.mawbGrossWeight ?? null,
-      issuingAgent: saved.issuingAgent ?? null,
-      isAliExpress: saved.isAliExpress ?? false,
-      aliexpressAgent: saved.aliexpressAgent ?? null,
-      mawbExtracted: saved.mawbExtracted ?? false,
-      // Freight couldn't be confidently reconciled from the MAWB → must be typed.
-      fretUncertain: saved.fretUncertain ?? false,
-      // Manifest-vs-MAWB cross-check (all LTAs). mawbMismatch = blocking colis
-      // discrepancy (red banner, Lancer disabled); mawbWarning = non-blocking
-      // weight gap (amber banner, rectifiable, Lancer stays enabled). Both null
-      // when MAWB metrics are unknown.
-      mawbMismatch: mawbCheck.blocking,
-      mawbWarning: mawbCheck.warning,
-      automationState: saved[CHECKPOINT_KEY] ?? null,
-    };
+      );
+  const mawbCheck = computeMawbVsManifestMismatch({
+    manifestNbr: mergedNombre,
+    manifestPoids: mergedPoids,
+    mawbNbr: saved.mawbNbrPieces,
+    mawbPoids: saved.mawbGrossWeight,
+  });
+
+  return {
+    id: entry.name,
+    name: entry.name,
+    folderPath: dirPath,
+    manifeste,
+    mawb,
+    refNumber,
+    refMismatch,
+    manifestPdfExtract,
+    files,
+    scelle1: saved.scelle1 ?? "",
+    scelle2: saved.scelle2 ?? "",
+    nombreContenant: mergedNombre,
+    poidTotal: mergedPoids,
+    sequenceNumber: saved.sequenceNumber ?? "",
+    lieuChargement: saved.lieuChargement ?? "",
+    currency: mergedCurrency,
+    totalValue: mergedTotalValue,
+    valueRangeAck: saved.valueRangeAck ?? false,
+    _editedFields: Array.isArray(saved._editedFields)
+      ? saved._editedFields
+      : [],
+    partiel: saved.partiel ?? false,
+    manifestRef: saved.manifestRef ?? "",
+    shipperName: saved.shipperName ?? "",
+    fretValue: saved.fretValue ?? "",
+    mawbCurrency: saved.mawbCurrency ?? "",
+    qteFacturee: pickSavedOrExtracted(
+      saved.qteFacturee,
+      manifestPdfExtract?.ok ? manifestPdfExtract.qteFacturee : null,
+      "",
+    ),
+    partiels: saved.partiels ?? null,
+    partielSequences: saved.partielSequences ?? null,
+    mawbNbrPieces: saved.mawbNbrPieces ?? null,
+    mawbGrossWeight: saved.mawbGrossWeight ?? null,
+    issuingAgent: saved.issuingAgent ?? null,
+    isAliExpress: saved.isAliExpress ?? false,
+    aliexpressAgent: saved.aliexpressAgent ?? null,
+    mawbExtracted: saved.mawbExtracted ?? false,
+    // Freight couldn't be confidently reconciled from the MAWB → must be typed.
+    fretUncertain: saved.fretUncertain ?? false,
+    // Manifest-vs-MAWB cross-check (all LTAs). mawbMismatch = blocking colis
+    // discrepancy (red banner, Lancer disabled); mawbWarning = non-blocking
+    // weight gap (amber banner, rectifiable, Lancer stays enabled). Both null
+    // when MAWB metrics are unknown.
+    mawbMismatch: mawbCheck.blocking,
+    mawbWarning: mawbCheck.warning,
+    automationState: saved[CHECKPOINT_KEY] ?? null,
+  };
 }
 
 // ── Scan a whole folder into acheminement objects (folder:scan IPC + monitor). ──
@@ -3676,7 +3744,11 @@ ipcMain.handle("acheminement:rescan-mawb", async (_event, { folderPath }) => {
       mawbExtracted: false, // force re-extraction on the scan below
       _editedFields: edited.filter((k) => !REEXTRACT.includes(k)),
     });
-    sendLog("info", "MAWB", `[${id}] Rescan manuel — nouvelle extraction MAWB…`);
+    sendLog(
+      "info",
+      "MAWB",
+      `[${id}] Rescan manuel — nouvelle extraction MAWB…`,
+    );
     const ach = await scanSingleAcheminement(path.dirname(folderPath), id);
     return { ok: true, ach };
   } catch (e) {
@@ -3727,7 +3799,8 @@ ipcMain.handle("automation:run", async (_event, acheminement) => {
   const queued = tryQueueDuringActiveBatch([acheminement]);
   if (queued) return queued;
   // The background manifest watcher is mid re-check on the shared BADR page.
-  if (watcherRunning) return { success: false, busy: true, error: WATCHER_BUSY_MSG };
+  if (watcherRunning)
+    return { success: false, busy: true, error: WATCHER_BUSY_MSG };
   if (singleRunsPending > 0) {
     sendLog(
       "info",
@@ -3755,12 +3828,14 @@ ipcMain.handle("automation:run", async (_event, acheminement) => {
 ipcMain.handle("automation:run-all", async (_event, acheminements) => {
   const queued = tryQueueDuringActiveBatch(acheminements || []);
   if (queued) return queued;
-  if (watcherRunning) return { success: false, busy: true, error: WATCHER_BUSY_MSG };
+  if (watcherRunning)
+    return { success: false, busy: true, error: WATCHER_BUSY_MSG };
   if (singleRunsPending > 0) {
     return {
       success: false,
       busy: true,
-      error: "Un LTA est en cours de traitement — relancez « Tout lancer » quand il est terminé.",
+      error:
+        "Un LTA est en cours de traitement — relancez « Tout lancer » quand il est terminé.",
     };
   }
   return await withBusy(() => runAllAutomationTasks(acheminements || []));
@@ -3777,159 +3852,155 @@ ipcMain.handle("automation:close-sessions", async () => {
 // regenerated it during signing. Invoked directly when idle, or drained from
 // declarationQueue by the monitor when a batch is running (BADR serialization).
 async function declareScellesPartielFlow(folderPath, signedSerie) {
-    const id = path.basename(folderPath);
-    const state = getAutomationState(folderPath);
-    const saved = readAcheminementFile(folderPath);
+  const id = path.basename(folderPath);
+  const state = getAutomationState(folderPath);
+  const saved = readAcheminementFile(folderPath);
 
-    const dumCle = state?.dumCle;
-    const dumSerie = state?.dumSerie;
-    const scelle1 = saved.scelle1;
-    const scelle2 = saved.scelle2;
+  const dumCle = state?.dumCle;
+  const dumSerie = state?.dumSerie;
+  const scelle1 = saved.scelle1;
+  const scelle2 = saved.scelle2;
 
-    // On failure, restore the waiting-signature panel (with the error attached)
-    // instead of bouncing the card to "error", so the user can retry just this
-    // step without re-running the whole partiel DUM flow.
-    const failWaiting = (errorMsg) => {
-      sendProgress(id, "partiel-waiting-signature", {
-        dumSerie,
-        dumCle,
-        error: errorMsg,
-      });
-      return { ok: false, error: errorMsg };
-    };
+  // On failure, restore the waiting-signature panel (with the error attached)
+  // instead of bouncing the card to "error", so the user can retry just this
+  // step without re-running the whole partiel DUM flow.
+  const failWaiting = (errorMsg) => {
+    sendProgress(id, "partiel-waiting-signature", {
+      dumSerie,
+      dumCle,
+      error: errorMsg,
+    });
+    return { ok: false, error: errorMsg };
+  };
 
-    if (!signedSerie || !signedSerie.trim()) {
-      return failWaiting("Série signée manquante");
-    }
-    if (!dumCle) {
-      return failWaiting("Clé DUM introuvable dans l'état sauvegardé");
-    }
-    if (!scelle1 || !scelle2) {
-      return failWaiting("Numéros de scellés manquants");
-    }
+  if (!signedSerie || !signedSerie.trim()) {
+    return failWaiting("Série signée manquante");
+  }
+  if (!dumCle) {
+    return failWaiting("Clé DUM introuvable dans l'état sauvegardé");
+  }
+  if (!scelle1 || !scelle2) {
+    return failWaiting("Numéros de scellés manquants");
+  }
 
-    // Normalize the user-entered signed serie: strip ALL whitespace anywhere
-    // (spaces, tabs, newlines, non-breaking spaces), then split into digits +
-    // optional trailing letter. Accepts "12847 F", "12847F", "0012847 F",
-    // "0012847F", "12847\nF", even "12 847 F". Leading zeros are dropped below
-    // via parseInt; the letter is uppercased.
-    const cleaned = String(signedSerie || "").replace(/\s+/g, "");
-    const withLetter = cleaned.match(/^(\d+)([A-Za-z])$/);
-    const digitsOnly = cleaned.match(/^(\d+)$/);
+  // Normalize the user-entered signed serie: strip ALL whitespace anywhere
+  // (spaces, tabs, newlines, non-breaking spaces), then split into digits +
+  // optional trailing letter. Accepts "12847 F", "12847F", "0012847 F",
+  // "0012847F", "12847\nF", even "12 847 F". Leading zeros are dropped below
+  // via parseInt; the letter is uppercased.
+  const cleaned = String(signedSerie || "").replace(/\s+/g, "");
+  const withLetter = cleaned.match(/^(\d+)([A-Za-z])$/);
+  const digitsOnly = cleaned.match(/^(\d+)$/);
 
-    let serie;
-    let cle;
-    if (withLetter) {
-      serie = String(parseInt(withLetter[1], 10) || withLetter[1]);
-      cle = withLetter[2].toUpperCase();
-    } else if (digitsOnly) {
-      serie = String(parseInt(digitsOnly[1], 10) || digitsOnly[1]);
-      cle = dumCle;
-    } else {
-      return failWaiting(
-        `Format de série invalide: "${signedSerie}". Format attendu: chiffres suivis d'une lettre (ex: "12345S" ou "12345 S").`,
-      );
-    }
+  let serie;
+  let cle;
+  if (withLetter) {
+    serie = String(parseInt(withLetter[1], 10) || withLetter[1]);
+    cle = withLetter[2].toUpperCase();
+  } else if (digitsOnly) {
+    serie = String(parseInt(digitsOnly[1], 10) || digitsOnly[1]);
+    cle = dumCle;
+  } else {
+    return failWaiting(
+      `Format de série invalide: "${signedSerie}". Format attendu: chiffres suivis d'une lettre (ex: "12345S" ou "12345 S").`,
+    );
+  }
 
+  sendLog(
+    "info",
+    "BADR",
+    `[${id}] Déclaration scellés — série signée: ${serie} clé: ${cle}`,
+  );
+  sendProgress(id, "running");
+
+  try {
+    const BADRDsCombineFinalize = require("../src/badr/badrDsCombineFinalize");
+    const badrConn = await ensureBadrSession();
+    await badrConn.navigateToAccueil();
+
+    const finalizer = new BADRDsCombineFinalize(badrConn.page, null, badrConn);
+    await finalizer.declarerScellesPartiel(
+      "301",
+      "085",
+      serie,
+      cle,
+      scelle1,
+      scelle2,
+    );
+
+    updateAutomationState(folderPath, { phase: "partiel_done" });
     sendLog(
       "info",
       "BADR",
-      `[${id}] Déclaration scellés — série signée: ${serie} clé: ${cle}`,
+      `[${id}] ✓ Scellés déclarés — DUM Normale Partiel terminée`,
     );
-    sendProgress(id, "running");
 
+    // Fetch the REAL registered (signed) DUM PDF: DEDOUANEMENT → Services →
+    // Rechercher par référence (301/085/année/série/clé + "Déclaration
+    // enregistrée") → Valider → IMPRIMER. The PDF saved during the run is only
+    // provisional (pre-signature) and must NOT be emailed.
+    let signedPdfPath = null;
     try {
-      const BADRDsCombineFinalize = require("../src/badr/badrDsCombineFinalize");
-      const badrConn = await ensureBadrSession();
       await badrConn.navigateToAccueil();
-
-      const finalizer = new BADRDsCombineFinalize(
-        badrConn.page,
-        null,
-        badrConn,
-      );
-      await finalizer.declarerScellesPartiel(
+      finalizer.page = badrConn.page;
+      const annee = new Date().getFullYear().toString();
+      // File name like "DS_3eme_acheminement_DUM_NORMAL_SIGNE_4885P" — the
+      // acheminement ordinal (accents stripped, spaces → "_"), not the raw folder.
+      const ordSlug = (acheminementOrdinal(id) || id)
+        .replace(/[éèêë]/gi, "e") // "3éme" → "3eme" (accents → ASCII)
+        .replace(/[àâä]/gi, "a")
+        .replace(/[îï]/gi, "i")
+        .replace(/[ôö]/gi, "o")
+        .replace(/[ûüù]/gi, "u")
+        .replace(/[çÇ]/g, "c")
+        .replace(/[^A-Za-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "");
+      const safeName = `DS_${ordSlug}_DUM_NORMAL_SIGNE_${serie}${cle}`
+        .replace(/[\\/:*?"<>|]/g, "_")
+        .slice(0, 120);
+      signedPdfPath = await finalizer.printRegisteredDumByRef(
         "301",
         "085",
+        annee,
         serie,
         cle,
-        scelle1,
-        scelle2,
+        { saveDir: folderPath, saveName: safeName },
       );
-
-      updateAutomationState(folderPath, { phase: "partiel_done" });
+      updateAutomationState(folderPath, { signedPdfPath });
+      sendLog("info", "BADR", `[${id}] ✓ DUM signé récupéré: ${signedPdfPath}`);
+    } catch (printErr) {
       sendLog(
-        "info",
+        "warn",
         "BADR",
-        `[${id}] ✓ Scellés déclarés — DUM Normale Partiel terminée`,
+        `[${id}] Récupération du DUM signé échouée: ${printErr.message} — email envoyé sans pièce jointe.`,
       );
-
-      // Fetch the REAL registered (signed) DUM PDF: DEDOUANEMENT → Services →
-      // Rechercher par référence (301/085/année/série/clé + "Déclaration
-      // enregistrée") → Valider → IMPRIMER. The PDF saved during the run is only
-      // provisional (pre-signature) and must NOT be emailed.
-      let signedPdfPath = null;
-      try {
-        await badrConn.navigateToAccueil();
-        finalizer.page = badrConn.page;
-        const annee = new Date().getFullYear().toString();
-        // File name like "DS_3eme_acheminement_DUM_NORMAL_SIGNE_4885P" — the
-        // acheminement ordinal (accents stripped, spaces → "_"), not the raw folder.
-        const ordSlug = (acheminementOrdinal(id) || id)
-          .replace(/[éèêë]/gi, "e") // "3éme" → "3eme" (accents → ASCII)
-          .replace(/[àâä]/gi, "a")
-          .replace(/[îï]/gi, "i")
-          .replace(/[ôö]/gi, "o")
-          .replace(/[ûüù]/gi, "u")
-          .replace(/[çÇ]/g, "c")
-          .replace(/[^A-Za-z0-9]+/g, "_")
-          .replace(/^_+|_+$/g, "");
-        const safeName = `DS_${ordSlug}_DUM_NORMAL_SIGNE_${serie}${cle}`
-          .replace(/[\\/:*?"<>|]/g, "_")
-          .slice(0, 120);
-        signedPdfPath = await finalizer.printRegisteredDumByRef(
-          "301",
-          "085",
-          annee,
-          serie,
-          cle,
-          { saveDir: folderPath, saveName: safeName },
-        );
-        updateAutomationState(folderPath, { signedPdfPath });
-        sendLog("info", "BADR", `[${id}] ✓ DUM signé récupéré: ${signedPdfPath}`);
-      } catch (printErr) {
-        sendLog(
-          "warn",
-          "BADR",
-          `[${id}] Récupération du DUM signé échouée: ${printErr.message} — email envoyé sans pièce jointe.`,
-        );
-      }
-
-      // LTA/MAWB reference from the manifest/MAWB filename (NOT the scellés).
-      const dumRef =
-        normalizeLotReference(extractLotReferenceFromFolder(folderPath)) ||
-        saved.refNumber ||
-        "";
-      await sendNotification({
-        subject: buildAcheminementSubject(id, "Dum Normale", dumRef),
-        text:
-          `Bonjour,\n\n` +
-          `Veuillez trouver ci-joint le DUM Normale Partiel signé pour la LTA N° ${dumRef}.\n\n` +
-          `-- MedAfrica --`,
-        attachments: signedPdfPath ? [{ path: signedPdfPath }] : [],
-      }).catch(() => {});
-
-      sendProgress(id, "done");
-      return { ok: true };
-    } catch (err) {
-      updateAutomationState(folderPath, { error: err.message });
-      sendLog(
-        "error",
-        "BADR",
-        `[${id}] Erreur déclaration scellés: ${err.message}`,
-      );
-      return failWaiting(err.message);
     }
+
+    // LTA/MAWB reference from the manifest/MAWB filename (NOT the scellés).
+    const dumRef =
+      normalizeLotReference(extractLotReferenceFromFolder(folderPath)) ||
+      saved.refNumber ||
+      "";
+    await sendNotification({
+      subject: buildAcheminementSubject(id, "Dum Normale", dumRef),
+      text:
+        `Bonjour,\n\n` +
+        `Veuillez trouver ci-joint le DUM Normale Partiel signé pour la LTA N° ${dumRef}.\n\n` +
+        `-- MedAfrica --`,
+      attachments: signedPdfPath ? [{ path: signedPdfPath }] : [],
+    }).catch(() => {});
+
+    sendProgress(id, "done");
+    return { ok: true };
+  } catch (err) {
+    updateAutomationState(folderPath, { error: err.message });
+    sendLog(
+      "error",
+      "BADR",
+      `[${id}] Erreur déclaration scellés: ${err.message}`,
+    );
+    return failWaiting(err.message);
+  }
 }
 
 ipcMain.handle(
@@ -3963,7 +4034,9 @@ ipcMain.handle(
       return { ok: false, error: WATCHER_BUSY_MSG };
     }
     // Counted as busy so the manifest watcher never reloads BADR mid-declaration.
-    return await withBusy(() => declareScellesPartielFlow(folderPath, signedSerie));
+    return await withBusy(() =>
+      declareScellesPartielFlow(folderPath, signedSerie),
+    );
   },
 );
 
