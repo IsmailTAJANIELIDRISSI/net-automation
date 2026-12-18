@@ -70,21 +70,24 @@ class Page {
   }
 }
 
-test("think pauses are random, within 1–4 s, never twice the same in a row", async () => {
+test("think pauses are random, within the range, never twice the same in a row", async () => {
   const { p, pauses } = make({ longPauseEvery: [1000, 1000] });
   for (let i = 0; i < 40; i++) await p.thinkPause();
   const ms = pauses.map((e) => e.ms);
-  assert.ok(ms.every((v) => v >= 1000 && v <= 4000));
+  const [lo, hi] = config.badrPacing.thinkMs;
+  assert.ok(ms.every((v) => v >= lo && v <= hi));
   for (let i = 1; i < ms.length; i++) assert.notEqual(ms[i], ms[i - 1]);
   assert.ok(new Set(ms).size > 30);
 });
 
-test("a long 5–10 s pause comes about every 8–12 actions", async () => {
+test("a long pause comes now and then (every N actions, within range)", async () => {
   const { p, pauses } = make();
   for (let i = 0; i < 100; i++) await p.thinkPause();
   const longs = pauses.filter((e) => e.kind === "long");
-  assert.ok(longs.length >= 8 && longs.length <= 13, `${longs.length} long pauses`);
-  assert.ok(longs.every((e) => e.ms >= 5000 && e.ms <= 10000));
+  const [e1, e2] = config.badrPacing.longPauseEvery;
+  const [l1, l2] = config.badrPacing.longPauseMs;
+  assert.ok(longs.length >= Math.floor(100 / e2) && longs.length <= Math.ceil(100 / e1) + 1, `${longs.length} long pauses`);
+  assert.ok(longs.every((e) => e.ms >= l1 && e.ms <= l2));
 });
 
 test("wrapped page: clicks are paced, reads are not, fixed waits get jitter", async () => {

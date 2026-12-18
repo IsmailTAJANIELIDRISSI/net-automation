@@ -49,14 +49,14 @@ const config = {
   // Every value is random within its range; nothing is a fixed sleep.
   badrPacing: {
     enabled: process.env.BADR_PACING !== "off",
-    thinkMs: msRange("BADR_THINK_MS", 1000, 4000), // before each click/navigation
-    longPauseMs: msRange("BADR_LONG_PAUSE_MS", 5000, 10000),
-    longPauseEvery: msRange("BADR_LONG_PAUSE_EVERY", 8, 12), // actions
+    thinkMs: msRange("BADR_THINK_MS", 1000, 2500), // before each click/navigation
+    longPauseMs: msRange("BADR_LONG_PAUSE_MS", 4000, 8000),
+    longPauseEvery: msRange("BADR_LONG_PAUSE_EVERY", 10, 15), // actions
     itemPauseMs: msRange("BADR_ITEM_PAUSE_MS", 8000, 20000), // between 2 LTAs
-    focusMs: msRange("BADR_FOCUS_MS", 300, 1000), // before filling/typing
+    focusMs: msRange("BADR_FOCUS_MS", 200, 600), // before filling/typing
     keyMs: msRange("BADR_KEY_MS", 60, 220), // per typed key
     waitJitter: msRange("BADR_WAIT_JITTER", 0.9, 1.4, parseFloat), // × existing waits
-    maxActionsPerMin: int("BADR_MAX_ACTIONS_PER_MIN", 10),
+    maxActionsPerMin: int("BADR_MAX_ACTIONS_PER_MIN", 15),
     maxItemsPerHour: int("BADR_MAX_ITEMS_PER_HOUR", 12),
     keepAliveMs: msRange("BADR_KEEPALIVE_MS", 420000, 660000), // 7–11 min idle
     retryBackoffMs: (process.env.BADR_RETRY_BACKOFF_MS || "30000,120000,300000")

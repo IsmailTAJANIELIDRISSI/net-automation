@@ -6,8 +6,8 @@
  *
  * Every BADR page the app uses is wrapped (wrap()) by BADRConnection, so all
  * clicks / fills / navigations of every BADR module go through here:
- *   - think pause before each click / navigation (random 1–4 s), and now and
- *     then a longer pause (5–10 s, about every 8–12 actions);
+ *   - think pause before each click / navigation (random 1–2.5 s), and now and
+ *     then a longer pause (4–8 s, about every 10–15 actions);
  *   - focus pause before filling a field; existing key-by-key typing
  *     (pressSequentially) gets a random 60–220 ms per key;
  *   - every fixed waitForTimeout(ms) gets a random factor (no fixed sleeps);

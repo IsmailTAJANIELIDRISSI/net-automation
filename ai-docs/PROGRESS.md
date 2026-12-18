@@ -5,6 +5,24 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-18 — BADR pacing tuned: +2–5 min per LTA
+
+**Need:** the first defaults added about 5–6 min per LTA. The target is +2–5 min.
+
+**Measured before (local logs):** DS combinée lot + poids, median 32 s (43 runs); DS finalization, median 20 s (21 runs); partiel with 3 lots, about 3 min (estimate: June run plus the 12/12 lot search and precheck).
+
+**Change (`config.badrPacing` defaults, `.env.example`):**
+- think pause: 1–4 s → **1–2.5 s**;
+- longer pause: 5–10 s every 8–12 actions → **4–8 s every 10–15 actions**;
+- focus pause: 0.3–1 s → **0.2–0.6 s**;
+- cap: 10 → **15 actions/min**.
+
+Everything else is unchanged: one LTA at a time, 8–20 s between LTAs, 12 LTAs/h, keepalive after 7–11 min, login guard, 45 min pause when blocked, 30 s / 2 min / 5 min backoff.
+
+**Result (simulation with BADR's measured response time):** DS combinée 52 s → ≈ 4 min 20 s (**+3.5 min**); partiel with 3 lots ≈ 3 min → ≈ 6 min 40 s (**+3.6 min**). The old defaults gave +5.7 and +6.1 min.
+
+**Files changed:** `src/config/config.js`, `.env.example`, `src/badr/badrPacing.js` (comment), `test/badrPacing.test.js` (ranges read from the config)
+
 ## 2026-12-18 — BADR pacing: human pace, fewer requests, stop when blocked
 
 **Problem:** the customs firewall started blocking our public IP (ERR_CONNECTION_RESET on every douane.gov.ma host). Biggest load found:
