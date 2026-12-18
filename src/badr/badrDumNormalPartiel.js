@@ -16,6 +16,7 @@ const path = require("path");
 const fs = require("fs");
 const os = require("os");
 const { createLogger } = require("../utils/logger");
+const pacing = require("./badrPacing");
 const { fetchMADRate, roundBADR } = require("../utils/exchangeRate");
 const {
   compressPdfForAnnex,
@@ -1287,9 +1288,12 @@ class BADRDumNormalPartiel {
         return;
       }
       if (attempt > 1) {
+        // Back off before re-sending (≈30 s, then ≈2 min) — never retry at once.
+        const backoff = pacing.backoffMs(attempt - 1);
         log.warn(
-          `Upload ${typeLabel}: nouvelle tentative ${attempt}/${MAX_ATTEMPTS}${lastMsg ? ` (BADR: ${lastMsg})` : ""}`,
+          `Upload ${typeLabel}: nouvelle tentative ${attempt}/${MAX_ATTEMPTS} dans ${Math.round(backoff / 1000)} s${lastMsg ? ` (BADR: ${lastMsg})` : ""}`,
         );
+        await pacing.unwrap(this.page).waitForTimeout(backoff);
         // Re-open the Documents tab so the annex form is fresh.
         await iframe.locator("a[href='#mainTab:tab7']").click().catch(() => {});
         await iframe.locator("#mainTab\\:form7").waitFor({ timeout: 10000 }).catch(() => {});

@@ -5,6 +5,47 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-18 — BADR pacing: human pace, fewer requests, stop when blocked
+
+**Problem:** the customs firewall started blocking our public IP (ERR_CONNECTION_RESET on every douane.gov.ma host). Biggest load found:
+- the BADR keepalive reloaded BADR **every 45 s**, both in the idle manifest watcher and in the Tout lancer monitor: about 80 full page loads per hour per PC, for hours, while LTAs wait for their manifest;
+- clicks and fills ran back to back with no cap (a partiel run is about 88 clicks/navigations plus 30 fills);
+- retries were near-instant (3 s, 1.5 s, 2 s, 60 s);
+- unlimited re-logins on session expiry. Two apps on the same account kick each other out, so that can loop;
+- nothing stopped the app when BADR refused connections.
+
+**Change:** one module, `src/badr/badrPacing.js`, configured in `config.badrPacing` (env `BADR_*`, see `.env.example`).
+- `BADRConnection` wraps its context/page with `pacing.wrap()`: every click, navigation, fill and typing of every BADR module goes through it, including popups (same proxy each time, so `context.pages()` identity checks still work). It adds:
+  - a think pause of 1–4 s before each click/navigation, and a 5–10 s pause about every 8–12 actions;
+  - a focus pause of 0.3–1 s before a fill; key-by-key typing at 60–220 ms per key;
+  - a random factor on every existing `waitForTimeout`;
+  - a cap of **10 actions/min**, shared by every app on the PC;
+  - a log line per action in `logs/badr-actions-YYYY-MM-DD.log`.
+- `runItem` makes one LTA's BADR work an item (lot + poids, partiel, finalisation DS, scellés):
+  - one item at a time across apps (lock file in `BADR_SHARED_DIR`);
+  - 8–20 s between two items;
+  - at most **12 items/hour**.
+- Keepalive: BADR is reloaded only after **7–11 min** without any BADR action (session expires after ~15 min), never during an item or a pause.
+- Logins:
+  - a quick second login waits 30–60 s;
+  - more than 3 logins in 15 min → pause 15 min;
+  - a re-login after a session expiry happens at most once per 10 min. A second expiry that soon pauses BADR (another session is probably using the account).
+- Stop when blocked: 2 network errors in 5 min (connection reset/refused/closed/timed-out, navigation timeout, HTTP 403), or one HTTP 429, trigger:
+  - **all BADR activity paused 45 min**, shared with the other apps and kept across a restart;
+  - an app log line and an email with the time and the error;
+  - no request at all until the pause ends. LTAs keep their state (a waiting-manifest LTA keeps waiting).
+- Retries back off at ≈30 s / 2 min / 5 min (± jitter): partiel BADR-session retry, annex upload, DS finalization (popup, PDF download, menus) and the automatic re-finalization.
+- Unchanged: what is filled and submitted, the flow order and PortNet (not touched). `fill()` stays `fill()`: turning it into keystrokes could trigger extra AJAX on autocomplete fields and alter masked date/number fields. Fills get the focus pause instead.
+- Tools:
+  - `npm run badr:dry-run` (`--profile=ds|partiel|batch`, `--verbose`) prints the pacing timeline on a virtual clock, without BADR;
+  - `npm run badr:stats [date]` prints the real rate from the action log.
+
+**Duration (dry run, time added by pacing):** DS combinée ≈ +6.5 min (lot + poids ≈ 3.5 min, finalization ≈ 3 min); partiel with 3 lots ≈ +8.7 min; a day of 3 DS + 1 partiel ≈ +29 min. Part of the rate-limit wait overlaps BADR's own response time, so the real increase is a bit lower.
+
+**Tests:** `test/badrPacing.test.js` (17). Also checked the wrapper on a real Chromium page: frames, popups, `context.pages()` identity, `filter({ has })`, ElementHandle, keyboard.
+
+**Files changed:** `src/badr/badrPacing.js` (new), `src/config/config.js`, `src/badr/badrConnection.js`, `src/badr/badrDumNormalPartiel.js`, `src/badr/badrDsCombineFinalize.js`, `electron/main.js`, `scripts/badr-pacing-dryrun.js` (new), `scripts/badr-action-stats.js` (new), `package.json`, `.env.example`, `test/badrPacing.test.js` (new)
+
 ## 2026-12-15 — Lancer re-checks only the clicked LTA; Lancer clicks run one after the other
 
 **Problem (log 15/12, 3 LTAs waiting for their manifest):** clicking Lancer on one LTA also re-checked every other waiting LTA, instead of leaving them to their 1 h interval. This happened on two paths:

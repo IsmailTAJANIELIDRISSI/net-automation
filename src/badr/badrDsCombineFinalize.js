@@ -1,10 +1,18 @@
 const { createLogger } = require("../utils/logger");
+const pacing = require("./badrPacing");
 const config = require("../config/config");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
 
 const log = createLogger("BADRDsCombineFinalize");
+
+/** Retry n (1-based) of a BADR request → wait ≈30 s, 2 min, 5 min first. */
+async function backoff(page, attempt, what) {
+  const ms = pacing.backoffMs(attempt);
+  log.warn(`${what} — nouvel essai dans ${Math.round(ms / 1000)} s`);
+  await pacing.unwrap(page).waitForTimeout(ms);
+}
 
 class BADRDsCombineFinalize {
   constructor(page, tempDownloadDir, badrConn = null) {
@@ -161,9 +169,9 @@ class BADRDsCombineFinalize {
         break;
       } catch {
         log.warn(
-          `Déclaration popup attempt ${attempt}/3 failed – retrying click…`,
+          `Déclaration popup attempt ${attempt}/3 failed`,
         );
-        await page.waitForTimeout(1500);
+        if (attempt < 3) await backoff(page, attempt, "Popup Déclaration");
       }
     }
     if (!popup) {
@@ -316,7 +324,7 @@ class BADRDsCombineFinalize {
         log.warn(
           `Téléchargement non reçu (tentative ${attempt}/${MAX_DOWNLOAD_ATTEMPTS}): ${err.message} — nouvel essai…`,
         );
-        await detailPopup.waitForTimeout(2000);
+        await backoff(detailPopup, attempt, "Téléchargement de l'autorisation");
       }
     }
 
@@ -419,6 +427,7 @@ class BADRDsCombineFinalize {
         log.warn(
           `DEDOUANEMENT menu stuck (attempt ${menuAttempt}/${MAX_MENU_RETRIES}): ${menuErr.message}. Refreshing BADR Accueil and retrying...`,
         );
+        await backoff(page, menuAttempt, "Menu DEDOUANEMENT");
         if (this.badrConn) {
           await this.badrConn.navigateToAccueil();
         } else {
@@ -489,6 +498,7 @@ class BADRDsCombineFinalize {
         log.warn(
           `DEDOUANEMENT menu stuck (attempt ${menuAttempt}/${MAX_MENU_RETRIES}): ${menuErr.message}. Refreshing BADR Accueil and retrying…`,
         );
+        await backoff(page, menuAttempt, "Menu DEDOUANEMENT");
         if (this.badrConn) {
           await this.badrConn.navigateToAccueil();
         } else {
@@ -576,6 +586,7 @@ class BADRDsCombineFinalize {
         log.warn(
           `Menu "Rechercher par référence" bloqué (tentative ${attempt}/${MAX_MENU_RETRIES}): ${menuErr.message} — rafraîchissement Accueil…`,
         );
+        await backoff(page, attempt, "Menu Rechercher par référence");
         if (this.badrConn) {
           await this.badrConn.navigateToAccueil();
           this.page = this.badrConn.page;
