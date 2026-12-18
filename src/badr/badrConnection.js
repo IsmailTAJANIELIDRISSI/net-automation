@@ -13,6 +13,7 @@ const path = require("path");
 const fs = require("fs");
 const config = require("../config/config");
 const { createLogger } = require("../utils/logger");
+const pacing = require("./badrPacing");
 
 const log = createLogger("BADRConnection");
 
@@ -55,9 +56,9 @@ class BADRConnection {
       log.error("Edge process error", { message: err.message });
     });
 
-    // Give Edge time to start and expose CDP endpoint
-    log.info("Waiting for Edge to start (4s)…");
-    await new Promise((r) => setTimeout(r, 4000));
+    // Give Edge time to start and expose CDP endpoint (local, no BADR request)
+    log.info("Waiting for Edge to start…");
+    await pacing.sleep(pacing.jitterWait(4000));
     log.info("Edge started");
   }
 
@@ -72,9 +73,14 @@ class BADRConnection {
 
     this.browser = await chromium.connectOverCDP(cdpUrl);
     const contexts = this.browser.contexts();
-    this.context = contexts.length
+    const rawContext = contexts.length
       ? contexts[0]
       : await this.browser.newContext();
+    // Every BADR page goes through the pacing layer (think pauses, rate limit,
+    // action log, stop-when-blocked) — see badrPacing.js. The same proxies are
+    // returned for popups / context.pages(), so page identity checks still work.
+    pacing.attachBlockDetection(rawContext);
+    this.context = pacing.wrap(rawContext);
 
     const pages = this.context.pages();
     this.page = pages.length ? pages[0] : await this.context.newPage();
@@ -91,8 +97,10 @@ class BADRConnection {
    *  3. Click Connexion
    *  4. Wait 5s → handle active-session popup if present
    */
-  async navigateAndLogin() {
+  async navigateAndLogin(reason = "connexion") {
     const { url, password } = config.badr;
+    // ≤ 3 logins / 15 min, a pause before a quick second login (badrPacing).
+    await pacing.beforeLogin(reason);
     // NOTE: BADR authenticates via USB certificate – no username field exists.
     log.info(`Navigating to BADR: ${url}`);
     await this.page.goto(url, { waitUntil: "domcontentloaded" });
@@ -180,6 +188,7 @@ class BADRConnection {
    * Full bootstrap: launch Edge → connect CDP → login.
    */
   async connect() {
+    pacing.assertNotPaused(); // blocked → no request at all
     if (this.page && !this.page.isClosed()) {
       log.info("Reusing existing BADR page/session");
       return;
@@ -191,6 +200,7 @@ class BADRConnection {
       log.info("Connected to existing Edge CDP session");
       return;
     } catch (existingErr) {
+      if (pacing.isPausedError(existingErr)) throw existingErr;
       log.warn("No reusable Edge session found – launching fresh Edge", {
         message: existingErr.message,
       });
@@ -244,6 +254,9 @@ class BADRConnection {
       log.warn(
         "BADR session expired — clicking recovery button and re-logging in…",
       );
+      // At most one re-login per 10 min, after a 30–60 s pause; a second
+      // expiry that soon pauses BADR (another session may be using the account).
+      await pacing.beforeExpiryRelogin();
       // The timeout page has an 'Accueil' button that calls allerLogin('/badr')
       // Clicking it navigates to the login page automatically.
       await this.page
@@ -251,7 +264,7 @@ class BADRConnection {
         .click()
         .catch(() => {});
       await this.page.waitForTimeout(1500);
-      await this.navigateAndLogin();
+      await this.navigateAndLogin("session expirée");
       log.info("Session recovery complete — BADR re-login successful.");
       return;
     }

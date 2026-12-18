@@ -1,6 +1,23 @@
 "use strict";
 require("dotenv").config();
 
+/** Integer env value, or the default. */
+function int(name, def) {
+  const v = parseInt(process.env[name], 10);
+  return Number.isFinite(v) ? v : def;
+}
+
+/** "min,max" env value → [min, max] (default when missing/invalid). */
+function msRange(name, min, max, parse = (s) => parseInt(s, 10)) {
+  const parts = String(process.env[name] || "")
+    .split(",")
+    .map((s) => parse(s.trim()));
+  if (parts.length === 2 && parts.every(Number.isFinite) && parts[0] <= parts[1]) {
+    return parts;
+  }
+  return [min, max];
+}
+
 const config = {
   // ── BADR ──────────────────────────────────────────────────────────────────
   badr: {
@@ -25,6 +42,40 @@ const config = {
     operateurLabel:
       process.env.BADR_OPERATEUR_LABEL ||
       "CIE NATIONALE ROYAL AIR MAROC(81/9667)",
+  },
+
+  // ── BADR PACING ───────────────────────────────────────────────────────────
+  // How fast and how often the app touches BADR (see src/badr/badrPacing.js).
+  // Every value is random within its range; nothing is a fixed sleep.
+  badrPacing: {
+    enabled: process.env.BADR_PACING !== "off",
+    thinkMs: msRange("BADR_THINK_MS", 1000, 2500), // before each click/navigation
+    longPauseMs: msRange("BADR_LONG_PAUSE_MS", 4000, 8000),
+    longPauseEvery: msRange("BADR_LONG_PAUSE_EVERY", 10, 15), // actions
+    itemPauseMs: msRange("BADR_ITEM_PAUSE_MS", 8000, 20000), // between 2 LTAs
+    focusMs: msRange("BADR_FOCUS_MS", 200, 600), // before filling/typing
+    keyMs: msRange("BADR_KEY_MS", 60, 220), // per typed key
+    waitJitter: msRange("BADR_WAIT_JITTER", 0.9, 1.4, parseFloat), // × existing waits
+    maxActionsPerMin: int("BADR_MAX_ACTIONS_PER_MIN", 15),
+    maxItemsPerHour: int("BADR_MAX_ITEMS_PER_HOUR", 12),
+    keepAliveMs: msRange("BADR_KEEPALIVE_MS", 420000, 660000), // 7–11 min idle
+    retryBackoffMs: (process.env.BADR_RETRY_BACKOFF_MS || "30000,120000,300000")
+      .split(",")
+      .map((v) => parseInt(v, 10))
+      .filter((v) => v > 0),
+    blockCooldownMs: int("BADR_BLOCK_COOLDOWN_MS", 45 * 60000),
+    blockSignals: int("BADR_BLOCK_SIGNALS", 2), // network errors within 5 min
+    loginPauseMs: msRange("BADR_LOGIN_PAUSE_MS", 30000, 60000), // before a re-login
+    maxLoginsPer15Min: int("BADR_MAX_LOGINS_PER_15MIN", 3),
+    reloginMinGapMs: int("BADR_RELOGIN_MIN_GAP_MS", 10 * 60000),
+    itemLockStaleMs: int("BADR_ITEM_LOCK_STALE_MS", 10 * 60000),
+    // Shared by every app on this PC (point it to a network share to also
+    // coordinate several PCs): item lock, action counter, "paused" state.
+    sharedDir:
+      process.env.BADR_SHARED_DIR ||
+      (process.env.ProgramData
+        ? require("path").join(process.env.ProgramData, "MedAfrica", "badr-pacing")
+        : require("path").join(require("os").tmpdir(), "medafrica-badr-pacing")),
   },
 
   // ── PORTNET ───────────────────────────────────────────────────────────────

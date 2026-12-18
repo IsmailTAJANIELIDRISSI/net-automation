@@ -16,6 +16,8 @@ require("dotenv").config({ path: path.join(__dirname, "..", ".env") });
 
 const config = require("../src/config/config");
 const { createLogger } = require("../src/utils/logger");
+// BADR pacing: think pauses, rate limit, one LTA at a time, stop when blocked.
+const badrPacing = require("../src/badr/badrPacing");
 const envLog = createLogger("StartupCheck");
 
 // ── Startup config sanity check ──────────────────────────────────────────────
@@ -343,7 +345,7 @@ const declarationQueue = [];
 // Drain queued partiel scellés declarations on the shared BADR session (called
 // inside the monitor loop, guarded by badrBusy so it can't race the keepalive).
 async function drainDeclarationQueue() {
-  if (declarationQueue.length === 0) return 0;
+  if (declarationQueue.length === 0 || badrPacing.isPaused()) return 0;
   const reqs = declarationQueue.splice(0);
   let done = 0;
   for (const { folderPath, signedSerie } of reqs) {
@@ -381,6 +383,7 @@ async function ensurePortnetSession() {
 
 async function ensureBadrSession() {
   const BADRConnection = require("../src/badr/badrConnection");
+  badrPacing.assertNotPaused(); // blocked → no BADR request until the pause ends
 
   if (sharedBadrConn?.page && !sharedBadrConn.page.isClosed()) {
     return sharedBadrConn;
@@ -421,6 +424,39 @@ async function closeSharedSessions() {
 // ── Session keepalives ─────────────────────────────────────────────────────────
 // BADR expires an idle session after ~15 min and Portnet after a while too; both
 // need a real HTTP request to reset the server-side idle timer.
+
+// Signs of blocking (connection reset/refused, 429/403, …) or a login storm:
+// badrPacing has stopped ALL BADR activity — tell the operator (app log + email).
+badrPacing.on("paused", ({ reason, until, detail, at }) => {
+  const hhmm = (t) =>
+    new Date(t).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+  const msg = `BADR en pause depuis ${hhmm(at)} jusqu'à ${hhmm(until)} — ${reason}. Aucune requête BADR pendant ce temps (les LTA restent en l'état).`;
+  sendLog("error", "BADR", `${msg}${detail ? ` Détail : ${detail}` : ""}`);
+  sendNotification({
+    subject: `BADR en pause jusqu'à ${hhmm(until)} — ${reason}`,
+    text:
+      `Bonjour,\n\n${msg}\n\n` +
+      (detail ? `Détail : ${detail}\n` : "") +
+      `Heure : ${new Date(at).toLocaleString("fr-FR")}\n\n` +
+      `L'application reprendra BADR automatiquement après cette heure. ` +
+      `Si le blocage continue, vérifiez l'accès à badr.douane.gov.ma depuis ce réseau.\n\n-- MedAfrica --`,
+  }).catch(() => {});
+});
+
+/**
+ * BADR keepalive, only when BADR has been idle for a random 7–11 min
+ * (badrPacing.keepAliveDue) and never while paused or while an LTA is being
+ * processed. BADR expires an idle session after ~15 min; this used to reload
+ * BADR every 45 s.
+ */
+async function badrKeepAliveIfDue() {
+  if (badrPacing.itemActive() || badrPacing.isPaused() || !badrPacing.keepAliveDue()) {
+    return false;
+  }
+  await badrKeepAliveOnce();
+  badrPacing.noteKeepAlive();
+  return true;
+}
 
 /** One BADR keepalive: real page reload (sends a request) then back to Accueil. */
 async function badrKeepAliveOnce() {
@@ -541,9 +577,12 @@ async function manifestWatchTick() {
     // monitor also runs its own keepalive + re-checks) — stay out of its way.
     if (appBusy > 0 || batchRunning || monitorActive) return;
 
-    // 1. Keep BADR alive.
+    // BADR paused (blocking detected) → no keepalive, no re-check until it ends.
+    if (badrPacing.isPaused()) return;
+
+    // 1. Keep BADR alive (only after 7–11 min without any BADR action).
     try {
-      await badrKeepAliveOnce();
+      await badrKeepAliveIfDue();
     } catch (err) {
       sendLog(
         "warn",
@@ -753,7 +792,20 @@ function isNouveauStatus(statusText) {
   return normalizePortnetStatus(statusText).startsWith("nouveau");
 }
 
-async function prepareLotAndWeightCheck(acheminement) {
+// BADR work of one LTA = one paced "item" (badrPacing.runItem): one at a time
+// across apps, 8–20 s between two, max N per hour.
+const prepareLotAndWeightCheck = (ach) =>
+  badrPacing.runItem(`${ach.id} (lot + poids)`, () => prepareLotAndWeightCheckImpl(ach));
+const finalizeAcceptedOnBadr = (ach, badrRef) =>
+  badrPacing.runItem(`${ach.id} (finalisation DS)`, () => finalizeAcceptedOnBadrImpl(ach, badrRef));
+const runPartielDumFlow = (ach) =>
+  badrPacing.runItem(`${ach.id} (partiel)`, () => runPartielDumFlowImpl(ach));
+const declareScellesPartielFlow = (folderPath, signedSerie) =>
+  badrPacing.runItem(`${path.basename(folderPath)} (scellés)`, () =>
+    declareScellesPartielFlowImpl(folderPath, signedSerie),
+  );
+
+async function prepareLotAndWeightCheckImpl(acheminement) {
   const {
     id,
     folderPath,
@@ -1357,7 +1409,7 @@ async function submitPortnetPhase(acheminement, lotInfo, portnetPage) {
   return { success: true, portnetRef };
 }
 
-async function finalizeAcceptedOnBadr(acheminement, badrRef) {
+async function finalizeAcceptedOnBadrImpl(acheminement, badrRef) {
   const { id, folderPath, scelle1, scelle2 } = acheminement;
   const BADRDsCombineFinalize = require("../src/badr/badrDsCombineFinalize");
 
@@ -1457,7 +1509,6 @@ async function monitorPendingPortnetRequests(
   // missed click; see badrDsCombineFinalize.js). folderPath → { ach, attempts, nextAttemptAt }.
   const finalizeRetry = new Map();
   const FINALIZE_MAX_ATTEMPTS = 3;
-  const FINALIZE_RETRY_COOLDOWN_MS = 60_000;
 
   /** finalizeAcceptedOnBadr wrapped with the badrBusy guard (keepalive-safe). */
   async function attemptFinalize(ach, badrRef) {
@@ -1471,7 +1522,7 @@ async function monitorPendingPortnetRequests(
 
   /** Re-attempt finalizations that failed, once their cooldown has elapsed. */
   async function retryFailedFinalizations() {
-    if (finalizeRetry.size === 0) return 0;
+    if (finalizeRetry.size === 0 || badrPacing.isPaused()) return 0;
     let done = 0;
     const now = Date.now();
     for (const [fp, entry] of [...finalizeRetry]) {
@@ -1504,7 +1555,7 @@ async function monitorPendingPortnetRequests(
         );
       } else {
         entry.attempts++;
-        entry.nextAttemptAt = Date.now() + FINALIZE_RETRY_COOLDOWN_MS;
+        entry.nextAttemptAt = Date.now() + badrPacing.backoffMs(entry.attempts + 1); // ≈5 min
       }
     }
     return done;
@@ -1540,7 +1591,7 @@ async function monitorPendingPortnetRequests(
         finalizeRetry.set(ach.folderPath, {
           ach,
           attempts: 1,
-          nextAttemptAt: Date.now() + FINALIZE_RETRY_COOLDOWN_MS,
+          nextAttemptAt: Date.now() + badrPacing.backoffMs(2), // ≈2 min
         });
       }
       continue;
@@ -1561,7 +1612,7 @@ async function monitorPendingPortnetRequests(
   // traitement) is re-checked right away by drainInjectionQueue — only that one;
   // the others keep their interval.
   async function retryWaitingManifest() {
-    if (manifestRetry.length === 0) return 0;
+    if (manifestRetry.length === 0 || badrPacing.isPaused()) return 0;
     let submitted = 0;
     const stillWaiting = [];
     for (const ach of manifestRetry) {
@@ -1736,23 +1787,16 @@ async function monitorPendingPortnetRequests(
     if (badrBusy || badrRefreshInProgress) return;
     badrRefreshInProgress = true;
     try {
-      sendLog(
-        "info",
-        "BADR",
-        "Refreshing BADR session to prevent timeout during Portnet polling...",
-      );
-      await badrKeepAliveOnce(); // real reload + back to Accueil (shared helper)
-      sendLog(
-        "info",
-        "BADR",
-        "BADR session keepalive sent — session refreshed.",
-      );
+      // Checked every 45 s, but BADR is only reloaded after 7–11 min idle.
+      if (await badrKeepAliveIfDue()) {
+        sendLog("info", "BADR", "BADR session keepalive sent — session refreshed.");
+      }
     } catch (err) {
       sendLog("warn", "BADR", `Failed to refresh BADR session: ${err.message}`);
     } finally {
       badrRefreshInProgress = false;
     }
-  }, 45000); // 45 seconds — frequent enough to keep BADR session alive
+  }, 45000); // check only — see badrKeepAliveIfDue
 
   const maxAttempts = 240;
   // While only waiting-manifest LTAs remain the loop ticks once a minute and keeps
@@ -1796,7 +1840,7 @@ async function monitorPendingPortnetRequests(
       if (pending.size === 0 && manifestRetry.length === 0) {
         // Only failed-finalization retries remain (rare: happens when the LTA that
         // just failed to finalize was the sole item left in this batch). Their own
-        // cooldown (FINALIZE_RETRY_COOLDOWN_MS) already gates retryFailedFinalizations()
+        // backoff (badrPacing.backoffMs) already gates retryFailedFinalizations()
         // above — just idle briefly and loop back, no manifest-specific bookkeeping.
         await portnetPage.waitForTimeout(5000);
         continue;
@@ -2050,7 +2094,7 @@ async function monitorPendingPortnetRequests(
             finalizeRetry.set(ach.folderPath, {
               ach,
               attempts: 1,
-              nextAttemptAt: Date.now() + FINALIZE_RETRY_COOLDOWN_MS,
+              nextAttemptAt: Date.now() + badrPacing.backoffMs(2), // ≈2 min
             });
           }
         } else if (isRejectedStatus(statusText)) {
@@ -2200,7 +2244,7 @@ async function monitorPendingPortnetRequests(
 
 // ── Partiel DUM Normale — full BADR flow (no Portnet) ────────────────────────
 
-async function runPartielDumFlow(acheminement) {
+async function runPartielDumFlowImpl(acheminement) {
   const { id, folderPath } = acheminement;
 
   // Folder deleted from disk → bail before any BADR work or email.
@@ -2481,6 +2525,7 @@ async function runPartielDumFlow(acheminement) {
         );
       }
     } catch (preErr) {
+      if (badrPacing.isPausedError(preErr)) throw preErr;
       if (singleLot) {
         // Can't judge a single lot without the check → stop (retryable), never
         // build a one-lot DUM Normale on a guess.
@@ -2561,12 +2606,13 @@ async function runPartielDumFlow(acheminement) {
         break; // success — exit retry loop
       } catch (err) {
         if (err instanceof BadrSessionError && attempt < MAX_BADR_RETRIES) {
+          const wait = badrPacing.backoffMs(attempt); // ≈30 s, then ≈2 min
           sendLog(
             "warn",
             "Automation",
-            `BADR erreur interne détectée — tentative ${attempt + 1}/${MAX_BADR_RETRIES}…`,
+            `BADR erreur interne détectée — tentative ${attempt + 1}/${MAX_BADR_RETRIES} dans ${Math.round(wait / 1000)} s…`,
           );
-          await new Promise((r) => setTimeout(r, 3000));
+          await badrPacing.sleep(wait);
           continue;
         }
         throw err; // non-BADR error or exhausted retries
@@ -2604,6 +2650,8 @@ async function runPartielDumFlow(acheminement) {
     sendProgress(id, "done");
     return { success: true };
   } catch (err) {
+    const paused = badrPausedResult(id, folderPath, err);
+    if (paused) return paused;
     // Préapurement poids/colis mismatch: badrDumNormalPartiel persisted a
     // `poidsMismatch` (with the lots screenshot) + the right phase before
     // throwing. Email the operator once and reflect the proper card status,
@@ -2772,11 +2820,26 @@ async function runAutomationTask(
       error: finalState?.error || "Processing did not complete",
     };
   } catch (err) {
+    const paused = badrPausedResult(id, folderPath, err);
+    if (paused) return paused;
     updateAutomationState(folderPath, { phase: "error", error: err.message });
     sendLog("error", "Automation", `Failed for "${id}": ${err.message}`);
     sendProgress(id, "error", { error: err.message });
     return { success: false, error: err.message };
   }
+}
+
+/**
+ * BADR paused (blocking detected): not the LTA's fault — keep its state as it
+ * is (a waiting-manifest LTA keeps waiting) and say when BADR resumes.
+ */
+function badrPausedResult(id, folderPath, err) {
+  if (!badrPacing.isPausedError(err)) return null;
+  const st = getAutomationState(folderPath);
+  sendLog("warn", "BADR", `[${id}] ${err.message}`);
+  if (st?.phase === "waiting_manifest") sendProgress(id, "waiting-manifest");
+  else sendProgress(id, "error", { error: err.message });
+  return { success: false, paused: true, error: err.message };
 }
 
 async function runAllAutomationTasks(acheminements) {
@@ -3851,7 +3914,7 @@ ipcMain.handle("automation:close-sessions", async () => {
 // serie. signedSerie may differ from the originally validated dumSerie if BADR
 // regenerated it during signing. Invoked directly when idle, or drained from
 // declarationQueue by the monitor when a batch is running (BADR serialization).
-async function declareScellesPartielFlow(folderPath, signedSerie) {
+async function declareScellesPartielFlowImpl(folderPath, signedSerie) {
   const id = path.basename(folderPath);
   const state = getAutomationState(folderPath);
   const saved = readAcheminementFile(folderPath);

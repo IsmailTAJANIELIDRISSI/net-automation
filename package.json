@@ -5,6 +5,8 @@
   "scripts": {
     "autopull": "node scripts/auto-pull.js",
     "test": "node --test \"test/*.test.js\" \"test/*.test.mjs\"",
+    "badr:dry-run": "node scripts/badr-pacing-dryrun.js",
+    "badr:stats": "node scripts/badr-action-stats.js",
     "postinstall": "npx playwright install chromium",
     "predev": "npm run autopull",
     "dev": "concurrently -k -n VITE,ELECTRON -c cyan,green \"vite\" \"node scripts/wait-vite.js\"",
