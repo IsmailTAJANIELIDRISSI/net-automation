@@ -396,6 +396,17 @@ async function ensureBadrSession() {
   try {
     await sharedBadrConn.connect();
   } catch (err) {
+    if (err && err.badrLoginFailed) {
+      // Login not verified (still on the login form / unexpected page): never
+      // retry automatically — blind re-logins and unauthenticated requests to
+      // hab_index.xhtml are what trigger the F5 « Request Rejected » block.
+      sendLog(
+        "error",
+        "BADR",
+        `Connexion BADR non aboutie (${err.message}) — aucune relance automatique.`,
+      );
+      throw err;
+    }
     sendLog(
       "warn",
       "BADR",

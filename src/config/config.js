@@ -42,6 +42,10 @@ const config = {
     operateurLabel:
       process.env.BADR_OPERATEUR_LABEL ||
       "CIE NATIONALE ROYAL AIR MAROC(81/9667)",
+    // Human-emulation layer (src/badr/badrStealth.js) — BADR only: stealth
+    // script on every document + human CDP mouse/keyboard/wheel/file chooser
+    // for every paced action. Set BADR_STEALTH=off for plain Playwright.
+    stealth: process.env.BADR_STEALTH !== "off",
   },
 
   // ── BADR PACING ───────────────────────────────────────────────────────────

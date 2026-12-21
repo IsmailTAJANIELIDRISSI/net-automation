@@ -22,8 +22,11 @@
  *     the other apps (a restart does not resume early);
  *   - every BADR action is logged with a timestamp (logs/badr-actions-*.log).
  *
- * No stealth of any kind: no user-agent / fingerprint change, no proxy, no
- * captcha handling. Only HOW FAST and HOW OFTEN.
+ * The human-emulation layer (badrStealth.js: CDP mouse/keyboard, wheel scroll,
+ * native file chooser, anti-remnant stealth script, idle micro-movements) is
+ * attached with attachHuman() and takes over every paced click / fill / typing /
+ * press / upload / navigation. This file still decides HOW FAST and HOW OFTEN.
+ * No user-agent / fingerprint change, no proxy, no captcha handling.
  */
 const fs = require("fs");
 const os = require("os");
@@ -106,6 +109,25 @@ class BADRPacing extends EventEmitter {
     this._holdingItemLock = false;
     this._lastHeartbeat = 0;
     this._limitLogged = 0;
+    this._human = null; // HumanLayer from badrStealth.js (null = plain Playwright)
+  }
+
+  /**
+   * Attach the human-emulation layer (badrStealth.js) built by BADRConnection.
+   * Every paced click / fill / typing / press / upload and every goto / reload
+   * then goes through it. Pass null to detach (plain Playwright).
+   */
+  attachHuman(layer) {
+    if (this._human && this._human !== layer) {
+      try {
+        this._human.stop?.();
+      } catch {
+        /* ignore */
+      }
+    }
+    this._human = layer || null;
+    if (this._human && !this._human.pacing) this._human.pacing = this;
+    return this._human;
   }
 
   // ── Random delays ───────────────────────────────────────────────────────
@@ -176,6 +198,15 @@ class BADRPacing extends EventEmitter {
   async humanType(locator, text, opts = {}) {
     const raw = this.unwrap(locator);
     await this.focusPause("typing");
+    if (this._human) {
+      const res = await this._human.perform({
+        target: raw,
+        cls: raw?.constructor?.name || "Locator",
+        method: "pressSequentially",
+        args: [String(text), opts],
+      });
+      if (res) return undefined;
+    }
     for (const ch of String(text)) {
       await raw.pressSequentially(ch, { ...opts, delay: 0 });
       await this.sleep(this.keyDelay(ch));
@@ -629,6 +660,21 @@ class BADRPacing extends EventEmitter {
     this._logLine(SERVER_ACTIONS.has(method) ? "ACTION" : "TYPE", method, what);
     this.onEvent?.({ t: this.now(), type: "action", method, what });
     try {
+      // Human-emulation layer (badrStealth.js): real CDP mouse / keyboard / wheel
+      // / file chooser. perform() returns null when it cannot act safely → the
+      // normal Playwright call below runs unchanged (same behaviour as before).
+      if (this._human) {
+        const humanRes = await this._human.perform({ target, cls, method, args });
+        if (humanRes) return this._wrapValue(humanRes.value);
+      }
+      if (method === "goto" || method === "reload") {
+        const navPage =
+          cls === "Page" ? target : cls === "Frame" && target.page ? target.page() : null;
+        if (this._human?.preNavigation) await this._human.preNavigation(navPage);
+        const navRes = await fn.apply(target, args);
+        if (this._human?.postLoadPause) await this._human.postLoadPause();
+        return this._wrapValue(navRes);
+      }
       if ((method === "pressSequentially" || method === "type") && typeof args[0] === "string") {
         const opts = args[1] && typeof args[1] === "object" ? args[1] : {};
         for (const ch of args[0]) {
