@@ -6,7 +6,8 @@ import ZoomControl from "./components/ZoomControl.jsx";
 import {
   getMissingRequiredFields,
   getValueRangeIssue,
-  getPartielUnconfirmed,
+  getUnconfirmed,
+  getBadrOfflineIssue,
 } from "./requiredFields.js";
 
 /**
@@ -28,14 +29,17 @@ const NON_LAUNCHABLE_PHASES = new Set([
 ]);
 
 /** LTAs ready to be launched now: complete fields, no ref mismatch, not terminal/waiting. */
-function computeLaunchable(list) {
+function computeLaunchable(list, badrOffline = false) {
   return (list || []).filter((a) => {
     if (a.refMismatch) return false;
+    // TEMPORARY (BADR down): partiel refused, DS needs the séquence on the card.
+    if (getBadrOfflineIssue(a, badrOffline)) return false;
     if (NON_LAUNCHABLE_PHASES.has(a.automationState?.phase)) return false;
     // Out-of-range Valeur totale must be confirmed by the operator first.
     if (getValueRangeIssue(a) && !a.valueRangeAck) return false;
-    // Partiel: amounts + currencies must be confirmed (✓) on the card.
-    if (getPartielUnconfirmed(a).length > 0) return false;
+    // Poids + Nb. contenant (all LTAs) and, for partiel, amounts + currencies
+    // must be confirmed (✓) on the card.
+    if (getUnconfirmed(a).length > 0) return false;
     return getMissingRequiredFields(a).length === 0;
   });
 }
@@ -195,6 +199,14 @@ export default function App() {
   const [cardFilter, setCardFilter] = useState("all"); // all | pending | running | done | error
   // Set of card ids currently running a shipper MAWB extraction
   const [shipperLoadingIds, setShipperLoadingIds] = useState(new Set());
+  // TEMPORARY: BADR disabled in the main process (BADR_OFFLINE) → PortNet only.
+  const [badrOffline, setBadrOffline] = useState(false);
+  useEffect(() => {
+    window.api
+      .getBadrOffline?.()
+      .then((v) => setBadrOffline(!!v))
+      .catch(() => {});
+  }, []);
 
   const checkpointToStatus = (state) => {
     switch (state?.phase) {
@@ -366,6 +378,8 @@ export default function App() {
           fretConfirmed: p?.fretConfirmed ?? a.fretConfirmed,
           shipperConfirmed: p?.shipperConfirmed ?? a.shipperConfirmed,
           qteConfirmed: p?.qteConfirmed ?? a.qteConfirmed,
+          poidsConfirmed: p?.poidsConfirmed ?? a.poidsConfirmed,
+          colisConfirmed: p?.colisConfirmed ?? a.colisConfirmed,
           _editedFields: [...edited],
           manifestPdfExtract: a.manifestPdfExtract ?? p?.manifestPdfExtract,
           automationState: a.automationState ?? p?.automationState,
@@ -597,7 +611,7 @@ export default function App() {
   // ── Run all (sequential) ──────────────────────────────────────────────────
   const handleRunAll = useCallback(async () => {
     // Launchable LTAs right now (complete fields, not done/waiting/error).
-    const pending = computeLaunchable(acheminements);
+    const pending = computeLaunchable(acheminements, badrOffline);
 
     // Explain, per LTA, WHY it isn't launched by "Tout lancer" (mirrors
     // computeLaunchable) — otherwise the operator only sees "Aucun LTA complet".
@@ -619,6 +633,8 @@ export default function App() {
         reason = "référence incohérente (corrigez la réf. sur la carte)";
       } else if (phase && PHASE_SKIP_REASONS[phase]) {
         reason = PHASE_SKIP_REASONS[phase];
+      } else if (getBadrOfflineIssue(a, badrOffline)) {
+        reason = getBadrOfflineIssue(a, badrOffline);
       } else {
         const missing = getMissingRequiredFields(a);
         const vIssue = getValueRangeIssue(a);
@@ -626,8 +642,8 @@ export default function App() {
           reason = `champs obligatoires manquants : ${missing.join(", ")}`;
         } else if (vIssue && !a.valueRangeAck) {
           reason = `${vIssue.message} À confirmer sur la carte avant lancement`;
-        } else if (getPartielUnconfirmed(a).length > 0) {
-          reason = `à confirmer (✓) sur la carte : ${getPartielUnconfirmed(a).join(", ")}`;
+        } else if (getUnconfirmed(a).length > 0) {
+          reason = `à confirmer (✓) sur la carte : ${getUnconfirmed(a).join(", ")}`;
         }
       }
       if (reason) addLog("warn", "UI", `${a.name}: ignoré — ${reason}.`);
@@ -699,7 +715,7 @@ export default function App() {
       setIsRunning(false);
       runInProgressRef.current = false;
     }
-  }, [acheminements, folderPath]);
+  }, [acheminements, folderPath, badrOffline]);
 
   // ── Helper: add a local log entry ─────────────────────────────────────────
   const addLog = (level, context, message) => {
@@ -813,6 +829,21 @@ export default function App() {
               </div>
             ) : (
               <>
+                {/* TEMPORARY: BADR down → PortNet-only mode banner */}
+                {badrOffline && (
+                  <div className="mb-3 rounded-lg bg-amber-900/30 border border-amber-600/60 px-3 py-2">
+                    <p className="text-sm font-bold text-amber-300">
+                      BADR désactivé — mode PortNet seulement
+                    </p>
+                    <p className="text-xs text-amber-200/90 mt-0.5 leading-snug">
+                      L'application ne va pas sur BADR : saisissez la séquence
+                      manifeste, puis confirmez (✓) le poids et le nombre de
+                      colis sur chaque carte. Après acceptation PortNet, un email
+                      est envoyé : déclarez les scellés manuellement sur BADR.
+                      Les LTA partielles ne sont pas traitées.
+                    </p>
+                  </div>
+                )}
                 {/* Stat filters (hidden unless SHOW_STATS) */}
                 {SHOW_STATS && (
                 <div className="flex flex-wrap gap-2 mb-3">
@@ -885,6 +916,7 @@ export default function App() {
                         nextVol={statuses[ach.id]?.nextVol}
                         isGlobalRunning={isRunning}
                         shipperLoading={shipperLoadingIds.has(ach.id)}
+                        badrOffline={badrOffline}
                         onChange={handleChange}
                         onRun={handleRun}
                         onDelete={handleDelete}

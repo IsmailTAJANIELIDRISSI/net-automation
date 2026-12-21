@@ -46,6 +46,41 @@ export const qteConfirmKey = (ach) => norm(ach?.qteFacturee);
 export const isQteConfirmed = (ach) =>
   !!norm(ach?.qteFacturee) && ach?.qteConfirmed === qteConfirmKey(ach);
 
+// ── Every LTA: ✓ on Poids total and Nb. contenant ──────────────────────────────
+// Same snapshot rule: editing the value voids its ✓; an empty value never counts.
+// (Needed now that BADR is down and no poids/colis is checked against BADR.)
+export const poidsConfirmKey = (ach) => norm(ach?.poidTotal).replace(",", ".");
+export const colisConfirmKey = (ach) => norm(ach?.nombreContenant);
+export const isPoidsConfirmed = (ach) =>
+  !!norm(ach?.poidTotal) && ach?.poidsConfirmed === poidsConfirmKey(ach);
+export const isColisConfirmed = (ach) =>
+  !!norm(ach?.nombreContenant) && ach?.colisConfirmed === colisConfirmKey(ach);
+
+/** Labels of the poids / nb colis still to confirm (all LTAs); [] = OK. */
+export function getWeightColisUnconfirmed(ach) {
+  const out = [];
+  if (!isPoidsConfirmed(ach)) out.push("Poids total");
+  if (!isColisConfirmed(ach)) out.push("Nb. contenant");
+  return out;
+}
+
+/** Everything still to confirm before launching (poids/colis + partiel ✓s). */
+export function getUnconfirmed(ach) {
+  return [...getWeightColisUnconfirmed(ach), ...getPartielUnconfirmed(ach)];
+}
+
+/**
+ * TEMPORARY (BADR down, PortNet-only mode): why this LTA can't be launched
+ * while BADR is disabled, or null. Partiel = 100 % BADR → refused; DS Combinée
+ * needs the manifest séquence typed on the card (no BADR lot lookup).
+ */
+export function getBadrOfflineIssue(ach, badrOffline) {
+  if (!badrOffline) return null;
+  if (ach?.partiel) return "LTA partielle impossible (BADR désactivé) — à traiter manuellement sur BADR";
+  if (!norm(ach?.sequenceNumber)) return "Séquence manifeste obligatoire (BADR désactivé)";
+  return null;
+}
+
 /** Labels of what a partiel LTA still needs confirmed; [] = OK (or not partiel). */
 export function getPartielUnconfirmed(ach) {
   if (!ach?.partiel) return [];

@@ -42,6 +42,15 @@ const config = {
     operateurLabel:
       process.env.BADR_OPERATEUR_LABEL ||
       "CIE NATIONALE ROYAL AIR MAROC(81/9667)",
+    // ── TEMPORARY: BADR down → PortNet-only mode (brahim, 2026-12-21) ─────────
+    // ON: the app never opens/touches BADR. DS Combinée takes séquence, poids and
+    // nb colis from the card (operator confirms them ✓), submits PortNet, follows
+    // the status and emails "LTA acceptée" — the operator declares the scellés on
+    // BADR by hand. Partiel LTAs (100 % BADR) are refused. All BADR logic is kept
+    // and simply skipped. To go back: BADR_OFFLINE=off in .env (or flip default).
+    offline: !["off", "false", "0"].includes(
+      String(process.env.BADR_OFFLINE ?? "on").trim().toLowerCase(),
+    ),
   },
 
   // ── BADR PACING ───────────────────────────────────────────────────────────

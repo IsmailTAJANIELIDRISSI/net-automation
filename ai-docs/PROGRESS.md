@@ -5,6 +5,22 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-21 — brahim: BADR down → PortNet-only mode + ✓ on Poids / Nb. contenant
+
+**Need:** BADR is down. The app must not go to BADR at all (no lot lookup, no poids check, no keepalive, no finalization). The operator fills the card (séquence manifeste, poids, nb colis, …), the app fills and sends PortNet, follows the status and emails when the LTA is accepted; the operator declares the scellés on BADR by hand. Nothing deleted — BADR logic is only skipped.
+
+**Switch:** `config.badr.offline` (`BADR_OFFLINE`, default **on** in brahim). Back to normal: `BADR_OFFLINE=off` in `.env` (or flip the default) — every BADR path is still there.
+
+**When on (`electron/main.js`, all marked "BADR_OFFLINE"):**
+- `prepareLotAndWeightCheckImpl` → `prepareFromCardBadrOffline`: lotInfo built from the card (séquence + clé required, poids and nb colis required, no BADR check); the card's poids goes to PortNet.
+- `finalizeAcceptedOnBadr` → `notifyAcceptedBadrOffline`: on PortNet "Acceptée", email "DS Combinée acceptée … — scellés à déclarer sur BADR" (DS série + scellés) and phase `badr_done` + `badrManual: true` (so it is never finalized on BADR later).
+- `runPartielDumFlow` / `declareScellesPartielFlow` refused (partiel is 100 % BADR).
+- No pacing item, `ensureBadrSession` throws, no keepalive, no manifest watcher / automatic manifest re-check, Tout lancer never opens BADR.
+
+**UI:** ✓ buttons next to Poids total and Nb. contenant on every card (snapshot rule like the partiel ✓s; required before Lancer / Tout lancer). In offline mode: banner, séquence required on DS cards, partiel cards can't launch, done cards say "déclarez les scellés manuellement sur BADR".
+
+**Files changed:** `src/config/config.js`, `electron/main.js`, `electron/preload.js`, `src/ui/requiredFields.js`, `src/ui/App.jsx`, `src/ui/components/AcheminementCard.jsx`, `test/weightColisConfirm.test.mjs` (new)
+
 ## 2026-12-18 — BADR pacing tuned: +2–5 min per LTA
 
 **Need:** the first defaults added about 5–6 min per LTA. The target is +2–5 min.

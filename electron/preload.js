@@ -64,6 +64,9 @@ contextBridge.exposeInMainWorld("api", {
     return () => ipcRenderer.removeListener("acheminements-changed", listener);
   },
 
+  // TEMPORARY: true while BADR is disabled (PortNet-only mode, BADR_OFFLINE).
+  getBadrOffline: () => ipcRenderer.invoke("app:badr-offline"),
+
   // ── App zoom (header − / % / + control) ────────────────────────────────────
   getZoom: () => ipcRenderer.invoke("zoom:get"),
   /** @param {"in"|"out"|"reset"} action */

@@ -3,7 +3,12 @@ import StatusBadge from "./StatusBadge.jsx";
 import {
   getMissingRequiredFields,
   getValueRangeIssue,
-  getPartielUnconfirmed,
+  getUnconfirmed,
+  getBadrOfflineIssue,
+  poidsConfirmKey,
+  colisConfirmKey,
+  isPoidsConfirmed,
+  isColisConfirmed,
   valueConfirmKey,
   fretConfirmKey,
   shipperConfirmKey,
@@ -61,12 +66,15 @@ export default function AcheminementCard({
   onDelete,
   onDeclareScelles,
   onRescanMawb,
+  badrOffline = false,
 }) {
   const { id, name, folderPath, manifeste, mawb, refNumber } = ach;
 
-  const field = (key, label, placeholder = "", type = "text") => (
+  // `confirm` (optional): { ok, onToggle, what } → a ✓ button next to the input.
+  const field = (key, label, placeholder = "", type = "text", confirm = null) => (
     <div className="flex flex-col gap-1">
       <label className="text-xs text-slate-400 font-medium">{label}</label>
+      <div className="flex gap-2">
       <input
         type={type}
         value={ach[key] ?? ""}
@@ -75,12 +83,21 @@ export default function AcheminementCard({
         // card added while other LTAs are being processed can still be corrected.
         disabled={isRunning || isDone}
         onChange={(e) => onChange(id, key, e.target.value)}
-        className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-sm
+        className="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-sm
                    text-slate-100 placeholder-slate-600
                    focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500/50
                    disabled:opacity-50 disabled:cursor-not-allowed
                    transition-colors"
       />
+      {confirm && (
+        <ConfirmButton
+          what={confirm.what}
+          confirmed={confirm.ok}
+          disabled={isRunning || isDone || !String(ach[key] ?? "").trim()}
+          onToggle={confirm.onToggle}
+        />
+      )}
+      </div>
     </div>
   );
 
@@ -113,7 +130,12 @@ export default function AcheminementCard({
   const fretOk = isFretConfirmed(ach);
   const shipperOk = isShipperConfirmed(ach);
   const qteOk = isQteConfirmed(ach);
-  const unconfirmed = getPartielUnconfirmed(ach);
+  // Every LTA: Poids total + Nb. contenant must be confirmed (✓) too.
+  const poidsOk = isPoidsConfirmed(ach);
+  const colisOk = isColisConfirmed(ach);
+  const unconfirmed = getUnconfirmed(ach);
+  // TEMPORARY (BADR down): partiel refused / DS needs the séquence typed.
+  const offlineIssue = getBadrOfflineIssue(ach, badrOffline);
   const toggleConfirm = (key, ok, snapshot) =>
     onChange(id, key, ok ? null : snapshot);
 
@@ -342,8 +364,16 @@ export default function AcheminementCard({
       <div className="grid grid-cols-2 gap-2">
         {field("scelle1", "Scellé #1", "ex: SN123456")}
         {field("scelle2", "Scellé #2", "ex: SN789012")}
-        {field("nombreContenant", "Nb. contenant", "ex: 3", "number")}
-        {field("poidTotal", "Poids total (kg)", "ex: 245.50", "number")}
+        {field("nombreContenant", "Nb. contenant", "ex: 3", "number", {
+          what: "Nb. contenant",
+          ok: colisOk,
+          onToggle: () => toggleConfirm("colisConfirmed", colisOk, colisConfirmKey(ach)),
+        })}
+        {field("poidTotal", "Poids total (kg)", "ex: 245.50", "number", {
+          what: "Poids total",
+          ok: poidsOk,
+          onToggle: () => toggleConfirm("poidsConfirmed", poidsOk, poidsConfirmKey(ach)),
+        })}
         {ach.partiel && (
           <div className="col-span-2 flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
@@ -392,7 +422,11 @@ export default function AcheminementCard({
           </div>
         )}
         {!ach.partiel &&
-          field("sequenceNumber", "Séquence (optionnel)", "ex: 3447 U")}
+          field(
+            "sequenceNumber",
+            badrOffline ? "Séquence (obligatoire — BADR désactivé)" : "Séquence (optionnel)",
+            "ex: 3447 U",
+          )}
         {field(
           "lieuChargement",
           hasManualSeqs && !partiels.some((p) => p?.lieu)
@@ -722,9 +756,19 @@ export default function AcheminementCard({
               ⚠ Champs obligatoires manquants : {missingRequired.join(", ")}
             </p>
           )}
-          {unconfirmed.length > 0 && !isRunning && (
+          {unconfirmed.length > 0 && !isRunning && !isDone && (
             <p className="text-[11px] text-amber-400 bg-amber-900/20 border border-amber-700/40 rounded px-2 py-1">
               ⚠ À confirmer (✓) : {unconfirmed.join(", ")}
+            </p>
+          )}
+          {offlineIssue && !isRunning && !isDone && (
+            <p className="text-[11px] text-amber-400 bg-amber-900/20 border border-amber-700/40 rounded px-2 py-1">
+              ⚠ {offlineIssue}
+            </p>
+          )}
+          {isDone && !ach.partiel && (badrOffline || ach.automationState?.badrManual) && (
+            <p className="text-[11px] text-emerald-300 bg-emerald-900/20 border border-emerald-700/40 rounded px-2 py-1">
+              ✓ Acceptée sur PortNet — déclarez les scellés manuellement sur BADR.
             </p>
           )}
           <div className="mt-1 flex gap-2">
@@ -740,7 +784,8 @@ export default function AcheminementCard({
                 !!ach.mawbMismatch ||
                 (hasMissingRequired && !isRunning) ||
                 valueBlocked ||
-                unconfirmed.length > 0
+                unconfirmed.length > 0 ||
+                !!offlineIssue
               }
               title={
                 ach.mawbMismatch
@@ -751,7 +796,7 @@ export default function AcheminementCard({
                       ? `Champs obligatoires manquants : ${missingRequired.join(", ")}`
                       : unconfirmed.length > 0
                         ? `À confirmer (✓) : ${unconfirmed.join(", ")}`
-                        : undefined
+                        : offlineIssue || undefined
               }
               className={`flex-1 py-2 rounded-lg text-sm font-semibold transition-all duration-200
             ${

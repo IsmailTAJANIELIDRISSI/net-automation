@@ -18,6 +18,11 @@ const config = require("../src/config/config");
 const { createLogger } = require("../src/utils/logger");
 // BADR pacing: think pauses, rate limit, one LTA at a time, stop when blocked.
 const badrPacing = require("../src/badr/badrPacing");
+// TEMPORARY (BADR down): PortNet-only mode — every BADR step is skipped, the BADR
+// code stays in place. See config.badr.offline / BADR_OFFLINE.
+const BADR_OFFLINE = !!config.badr.offline;
+const BADR_OFFLINE_MSG =
+  "BADR désactivé temporairement (BADR_OFFLINE) — l'application ne se connecte pas à BADR.";
 const envLog = createLogger("StartupCheck");
 
 // ── Startup config sanity check ──────────────────────────────────────────────
@@ -104,6 +109,8 @@ function stepZoom(action) {
 
 ipcMain.handle("zoom:get", () => currentZoom);
 ipcMain.handle("zoom:step", (_event, action) => stepZoom(action));
+// TEMPORARY: the UI shows the "BADR désactivé" banner + requires séquence/✓.
+ipcMain.handle("app:badr-offline", () => BADR_OFFLINE);
 
 // ── Window ────────────────────────────────────────────────────────────────────
 function createWindow() {
@@ -345,6 +352,7 @@ const declarationQueue = [];
 // Drain queued partiel scellés declarations on the shared BADR session (called
 // inside the monitor loop, guarded by badrBusy so it can't race the keepalive).
 async function drainDeclarationQueue() {
+  if (BADR_OFFLINE) return 0; // BADR off — scellés are declared by hand
   if (declarationQueue.length === 0 || badrPacing.isPaused()) return 0;
   const reqs = declarationQueue.splice(0);
   let done = 0;
@@ -382,6 +390,8 @@ async function ensurePortnetSession() {
 }
 
 async function ensureBadrSession() {
+  // BADR off: last safety net — nothing may open a BADR session.
+  if (BADR_OFFLINE) throw new Error(BADR_OFFLINE_MSG);
   const BADRConnection = require("../src/badr/badrConnection");
   badrPacing.assertNotPaused(); // blocked → no BADR request until the pause ends
 
@@ -450,6 +460,7 @@ badrPacing.on("paused", ({ reason, until, detail, at }) => {
  * BADR every 45 s.
  */
 async function badrKeepAliveIfDue() {
+  if (BADR_OFFLINE) return false; // BADR off — no keepalive
   if (badrPacing.itemActive() || badrPacing.isPaused() || !badrPacing.keepAliveDue()) {
     return false;
   }
@@ -579,6 +590,8 @@ async function manifestWatchTick() {
 
     // BADR paused (blocking detected) → no keepalive, no re-check until it ends.
     if (badrPacing.isPaused()) return;
+    // BADR off → no background manifest re-check (only the operator's Lancer).
+    if (BADR_OFFLINE) return;
 
     // 1. Keep BADR alive (only after 7–11 min without any BADR action).
     try {
@@ -794,16 +807,177 @@ function isNouveauStatus(statusText) {
 
 // BADR work of one LTA = one paced "item" (badrPacing.runItem): one at a time
 // across apps, 8–20 s between two, max N per hour.
+// BADR_OFFLINE (temporary): no BADR item at all → no pacing queue; the BADR
+// steps are skipped inside / replaced by the *Offline helpers below.
 const prepareLotAndWeightCheck = (ach) =>
-  badrPacing.runItem(`${ach.id} (lot + poids)`, () => prepareLotAndWeightCheckImpl(ach));
+  BADR_OFFLINE
+    ? prepareLotAndWeightCheckImpl(ach)
+    : badrPacing.runItem(`${ach.id} (lot + poids)`, () => prepareLotAndWeightCheckImpl(ach));
 const finalizeAcceptedOnBadr = (ach, badrRef) =>
-  badrPacing.runItem(`${ach.id} (finalisation DS)`, () => finalizeAcceptedOnBadrImpl(ach, badrRef));
+  BADR_OFFLINE
+    ? notifyAcceptedBadrOffline(ach, badrRef)
+    : badrPacing.runItem(`${ach.id} (finalisation DS)`, () => finalizeAcceptedOnBadrImpl(ach, badrRef));
 const runPartielDumFlow = (ach) =>
-  badrPacing.runItem(`${ach.id} (partiel)`, () => runPartielDumFlowImpl(ach));
+  BADR_OFFLINE
+    ? refusePartielBadrOffline(ach)
+    : badrPacing.runItem(`${ach.id} (partiel)`, () => runPartielDumFlowImpl(ach));
 const declareScellesPartielFlow = (folderPath, signedSerie) =>
-  badrPacing.runItem(`${path.basename(folderPath)} (scellés)`, () =>
-    declareScellesPartielFlowImpl(folderPath, signedSerie),
+  BADR_OFFLINE
+    ? Promise.resolve({ ok: false, error: BADR_OFFLINE_MSG })
+    : badrPacing.runItem(`${path.basename(folderPath)} (scellés)`, () =>
+        declareScellesPartielFlowImpl(folderPath, signedSerie),
+      );
+
+/**
+ * BADR_OFFLINE: a partiel LTA is a 100 % BADR flow (lots, DUM, scellés) — it
+ * can't run while BADR is down. Refused with a clear message, state untouched.
+ */
+async function refusePartielBadrOffline(acheminement) {
+  const { id } = acheminement;
+  const error = `LTA partielle non traitée — ${BADR_OFFLINE_MSG} À déclarer manuellement sur BADR.`;
+  sendLog("warn", "Automation", `[${id}] ${error}`);
+  sendProgress(id, "error", { error });
+  return { success: false, error, badrOffline: true };
+}
+
+/**
+ * BADR_OFFLINE: builds lotInfo from the card only (same shape as the "séquence
+ * fournie" path of prepareLotAndWeightCheckImpl) — no BADR, no poids check.
+ */
+function prepareFromCardBadrOffline(
+  acheminement,
+  { resolvedRef, folderLotReference, nombreMerged, poidMerged, currencyMerged, totalMerged },
+) {
+  const { id, folderPath, sequenceNumber } = acheminement;
+  const fail = (error) => {
+    updateAutomationState(folderPath, { phase: "error", error });
+    sendLog("warn", "Automation", `[${id}] ${error}`);
+    sendProgress(id, "error", { error });
+    return { success: false, error };
+  };
+
+  const seq = String(sequenceNumber || "").trim();
+  if (!seq) {
+    return fail(
+      "Séquence manifeste obligatoire (BADR désactivé) — saisissez la séquence (ex: 3447 U) sur la carte.",
+    );
+  }
+  const poids = parseFloat(String(poidMerged || "").replace(",", "."));
+  if (!Number.isFinite(poids) || poids <= 0) {
+    return fail("Poids total obligatoire (BADR désactivé) — saisissez le poids sur la carte.");
+  }
+  if (!String(nombreMerged || "").trim()) {
+    return fail("Nb. contenant obligatoire (BADR désactivé) — saisissez le nombre de colis sur la carte.");
+  }
+
+  const parts = seq.split(/[\s-]+/);
+  const serie = parts[0].padStart(7, "0");
+  const cle = parts[1] || "";
+  const annee = String(new Date().getFullYear());
+  const existingData = readAcheminementFile(folderPath);
+  const lotInfo = {
+    declarationRef: resolvedRef ? `301-000-${annee}-${serie}-${cle}` : "",
+    bureau: "301",
+    regime: "000",
+    annee,
+    serie,
+    cle,
+    sequenceNum: `${String(parseInt(serie, 10))}${cle ? ` ${cle}` : ""}`,
+    lieuChargement: acheminement.lieuChargement || "",
+    lotReference:
+      normalizeLotReference(folderLotReference) ||
+      normalizeLotReference(existingData?.lotReference) ||
+      normalizeLotReference(resolvedRef) ||
+      "",
+    // The operator's poids is what PortNet gets (no BADR préapurement check).
+    poidsBrut: poids,
+  };
+
+  sendLog(
+    "info",
+    "Automation",
+    `[${id}] BADR désactivé — données de la carte utilisées telles quelles : séquence ${lotInfo.sequenceNum}, poids ${poids} kg, ${nombreMerged} colis (aucune vérification BADR).`,
   );
+  updateAutomationState(folderPath, {
+    phase: "badr_checked",
+    lotInfo,
+    badrOffline: true,
+    userWeight: poidMerged,
+  });
+
+  return {
+    success: true,
+    lotInfo,
+    formFields: {
+      refNumber: resolvedRef,
+      nombreContenant: nombreMerged,
+      currency: currencyMerged,
+      totalValue: totalMerged,
+    },
+  };
+}
+
+/**
+ * BADR_OFFLINE: replaces finalizeAcceptedOnBadr. PortNet accepted the DS
+ * Combinée → email "LTA acceptée" (DS série + scellés) and mark the LTA done
+ * (phase badr_done + badrManual) so it is never finalized on BADR later — the
+ * operator declares the scellés on BADR by hand.
+ */
+async function notifyAcceptedBadrOffline(acheminement, badrRef) {
+  const { id, folderPath, scelle1, scelle2 } = acheminement;
+  const BADRDsCombineFinalize = require("../src/badr/badrDsCombineFinalize");
+  const st = getAutomationState(folderPath) || {};
+  if (st.badrManual && st.phase === "badr_done") {
+    return { success: true, declarationRef: badrRef, badrManual: true };
+  }
+
+  const folderName = path.basename(folderPath);
+  const achData = readAcheminementFile(folderPath);
+  const lotReference =
+    normalizeLotReference(extractLotReferenceFromFolder(folderPath)) ||
+    normalizeLotReference(achData?.lotReference) ||
+    normalizeLotReference(acheminement?.manifestRef) ||
+    normalizeLotReference(acheminement?.refNumber) ||
+    "";
+  const ref = String(badrRef || "");
+  const dsSerie = ref
+    ? BADRDsCombineFinalize.formatDsSerie(ref.slice(0, -1), ref.slice(-1))
+    : "";
+  const s1 = scelle1 || achData?.scelle1 || "";
+  const s2 = scelle2 || achData?.scelle2 || "";
+  const subject = buildAcheminementSubject(
+    folderName,
+    "DS Combinée acceptée",
+    lotReference || ref,
+  );
+
+  updateAutomationState(folderPath, {
+    phase: "badr_done",
+    badrRef,
+    badrManual: true, // BADR NOT done by the app — scellés to declare by hand
+    completedAt: new Date().toISOString(),
+    error: null,
+  });
+
+  await sendNotification({
+    subject: `${subject}${dsSerie ? ` - ${dsSerie}` : ""} — scellés à déclarer sur BADR`,
+    text:
+      `Bonjour,\n\n` +
+      `La DS Combinée de la LTA N° ${lotReference || "—"} a été ACCEPTÉE sur PortNet.\n` +
+      (dsSerie ? `Réf. DS série : ${dsSerie}\n` : "") +
+      (s1 || s2 ? `Scellés : ${[s1, s2].filter(Boolean).join(" / ")}\n` : "") +
+      `\nBADR est désactivé temporairement dans l'application : ` +
+      `merci de déclarer les scellés manuellement sur BADR.\n\n-- MedAfrica --`,
+  }).catch(() => {});
+
+  sendProgress(id, "done", { declarationRef: badrRef, badrManual: true });
+  sendLog(
+    "info",
+    "Process",
+    `"${id}" acceptée sur PortNet (DS ${dsSerie || ref}) — email envoyé ; scellés à déclarer manuellement sur BADR.`,
+  );
+  return { success: true, declarationRef: badrRef, badrManual: true };
+}
 
 async function prepareLotAndWeightCheckImpl(acheminement) {
   const {
@@ -931,6 +1105,21 @@ async function prepareLotAndWeightCheckImpl(acheminement) {
       sendProgress(id, "error", { error: vErr });
       return { success: false, error: vErr };
     }
+  }
+
+  // ── TEMPORARY: BADR down → PortNet-only (BADR_OFFLINE) ─────────────────────
+  // No BADR lot lookup and no préapurement poids/colis check: the operator
+  // gives the séquence (+ clé), poids and nb colis on the card and confirms
+  // them (✓) — those values go to PortNet as-is. The BADR path below is kept.
+  if (BADR_OFFLINE) {
+    return prepareFromCardBadrOffline(acheminement, {
+      resolvedRef,
+      folderLotReference,
+      nombreMerged,
+      poidMerged,
+      currencyMerged,
+      totalMerged,
+    });
   }
 
   const BADRLotLookup = require("../src/badr/badrLotLookup");
@@ -1613,6 +1802,12 @@ async function monitorPendingPortnetRequests(
   // the others keep their interval.
   async function retryWaitingManifest() {
     if (manifestRetry.length === 0 || badrPacing.isPaused()) return 0;
+    // BADR off → no automatic manifest re-check; drop them (the operator
+    // relaunches with Lancer once the card has its séquence).
+    if (BADR_OFFLINE) {
+      manifestRetry.length = 0;
+      return 0;
+    }
     let submitted = 0;
     const stillWaiting = [];
     for (const ach of manifestRetry) {
@@ -1781,6 +1976,7 @@ async function monitorPendingPortnetRequests(
   await dsCombine.openConsultationPage();
 
   // ── BADR session refresh every 2 minutes (prevent logout during long polling) ──
+  // (BADR_OFFLINE: badrKeepAliveIfDue returns false at once — BADR never touched.)
   let badrBusy = false;
   let badrRefreshInProgress = false;
   let badrRefreshInterval = setInterval(async () => {
@@ -2872,7 +3068,8 @@ async function runAllAutomationTasks(acheminements) {
     const needsPortnet = toProcess.some(
       (ach) => ach.partiel !== true && isActive(ach),
     );
-    const needsBadr = toProcess.some((ach) => isActive(ach));
+    // BADR_OFFLINE: never open BADR (PortNet-only mode).
+    const needsBadr = !BADR_OFFLINE && toProcess.some((ach) => isActive(ach));
 
     // Open Portnet + BADR sessions UP-FRONT and IN PARALLEL, so the user solves
     // the Portnet CAPTCHA and inserts the BADR USB certificate once at the start,
@@ -3645,6 +3842,9 @@ const SAVED_FIELDS = [
   "fretConfirmed",
   "shipperConfirmed",
   "qteConfirmed",
+  // ✓ on Poids total and Nb. contenant (snapshot of the value; void on change).
+  "poidsConfirmed",
+  "colisConfirmed",
   // "Issuing Carrier's Agent Name and City" (MAWB field) + AliExpress (AE)
   // detection derived from it — flags a card for value verification.
   "issuingAgent",
