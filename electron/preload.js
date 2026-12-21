@@ -66,6 +66,8 @@ contextBridge.exposeInMainWorld("api", {
 
   // TEMPORARY: true while BADR is disabled (PortNet-only mode, BADR_OFFLINE).
   getBadrOffline: () => ipcRenderer.invoke("app:badr-offline"),
+  /** Copy text to the system clipboard (card copy buttons). */
+  copyText: (text) => ipcRenderer.invoke("clipboard:write", text),
 
   // ── App zoom (header − / % / + control) ────────────────────────────────────
   getZoom: () => ipcRenderer.invoke("zoom:get"),

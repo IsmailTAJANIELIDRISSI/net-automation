@@ -5,6 +5,19 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-21 — brahim: resume PortNet follow-up after a restart; ✓ kept; Réf DS in the email
+
+**Problem:** the PC was switched off while the app followed a sent LTA. After restart the card showed "Déjà envoyé" with a disabled "En cours…" button, all ✓ were unticked, and "Tout lancer" skipped it ("à confirmer (✓)") — the LTA was stuck.
+
+**Causes / fixes:**
+- `scanSingleAcheminement` never returned the saved ✓ snapshots (value/fret/shipper/qte/poids/colis) → every ✓ was lost on restart (partiel ones too). Now returned.
+- A "running" status from the checkpoint (portnet-submitted…) kept the card in "En cours…" with nothing running. The card is now "running" only while the app really runs.
+- `isResumableSubmitted` (requiredFields.js): sent to PortNet, not finished, not rejected. Such an LTA skips the field/✓ checks (nothing is re-sent), its button reads "↻ Reprendre le suivi PortNet", and opening the folder resumes its follow-up automatically (`startBatch`, extracted from "Tout lancer").
+- Acceptance email (BADR offline): "Réf DS 0008511X" in the subject and "Référence DS : …" in the body; saved as `dsSerie`.
+- Card (for AnyDesk mobile use): mini copy buttons on Réf LTA, Scellé #1, Scellé #2 (clickable even when the card is Terminé/disabled) and a read-only "Réf DS (acceptée PortNet)" input above Valeur totale, format "8511 X", with its own copy button. Copy goes through main (`clipboard:write` IPC).
+
+**Files changed:** `electron/main.js`, `src/ui/requiredFields.js`, `src/ui/App.jsx`, `src/ui/components/AcheminementCard.jsx`, `test/weightColisConfirm.test.mjs`
+
 ## 2026-12-21 — brahim: BADR down → PortNet-only mode + ✓ on Poids / Nb. contenant
 
 **Need:** BADR is down. The app must not go to BADR at all (no lot lookup, no poids check, no keepalive, no finalization). The operator fills the card (séquence manifeste, poids, nb colis, …), the app fills and sends PortNet, follows the status and emails when the LTA is accepted; the operator declares the scellés on BADR by hand. Nothing deleted — BADR logic is only skipped.

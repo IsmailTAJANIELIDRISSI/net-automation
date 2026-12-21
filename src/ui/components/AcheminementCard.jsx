@@ -5,6 +5,7 @@ import {
   getValueRangeIssue,
   getUnconfirmed,
   getBadrOfflineIssue,
+  isResumableSubmitted,
   poidsConfirmKey,
   colisConfirmKey,
   isPoidsConfirmed,
@@ -18,6 +19,57 @@ import {
   isShipperConfirmed,
   isQteConfirmed,
 } from "../requiredFields.js";
+
+/** Mini copy button: copies `text` to the clipboard, shows ✓ for 1.5 s. */
+function CopyButton({ text, what }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async (e) => {
+    e.stopPropagation();
+    try {
+      if (window.api?.copyText) await window.api.copyText(text);
+      else await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      /* clipboard unavailable — nothing to do */
+    }
+  };
+  return (
+    <button
+      type="button"
+      onClick={copy}
+      title={copied ? "Copié !" : `Copier ${what}`}
+      aria-label={`Copier ${what}`}
+      className={`inline-flex items-center justify-center w-6 h-6 rounded border flex-shrink-0
+                  transition-colors ${
+                    copied
+                      ? "bg-emerald-600 border-emerald-500 text-white"
+                      : "bg-slate-900 border-slate-600 text-slate-400 hover:text-white hover:border-slate-400"
+                  }`}
+    >
+      {copied ? (
+        <svg viewBox="0 0 20 20" fill="currentColor" className="w-3.5 h-3.5" aria-hidden="true">
+          <path
+            fillRule="evenodd"
+            d="M16.7 5.3a1 1 0 0 1 0 1.4l-8 8a1 1 0 0 1-1.4 0l-4-4a1 1 0 1 1 1.4-1.4L8 12.6l7.3-7.3a1 1 0 0 1 1.4 0z"
+            clipRule="evenodd"
+          />
+        </svg>
+      ) : (
+        <svg viewBox="0 0 20 20" fill="currentColor" className="w-3.5 h-3.5" aria-hidden="true">
+          <path d="M7 3a2 2 0 0 0-2 2v1h2V5h8v8h-1v2h1a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2H7z" />
+          <path d="M3 9a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9z" />
+        </svg>
+      )}
+    </button>
+  );
+}
+
+/** PortNet "Référence DS" short form "8511X" / "0008511X" → "8511 X". */
+function formatRefDs(ref) {
+  const m = String(ref ?? "").replace(/\s+/g, "").match(/^0*(\d+)([A-Za-z])$/);
+  return m ? `${m[1]} ${m[2].toUpperCase()}` : String(ref ?? "").trim();
+}
 
 /** Icon-only ✓ toggle: grey/amber until confirmed, green once confirmed. */
 function ConfirmButton({ confirmed, disabled, onToggle, what }) {
@@ -60,6 +112,7 @@ export default function AcheminementCard({
   status = "idle",
   error,
   nextVol,
+  declarationRef,
   shipperLoading = false,
   onChange,
   onRun,
@@ -67,11 +120,14 @@ export default function AcheminementCard({
   onDeclareScelles,
   onRescanMawb,
   badrOffline = false,
+  isGlobalRunning = false,
 }) {
   const { id, name, folderPath, manifeste, mawb, refNumber } = ach;
 
   // `confirm` (optional): { ok, onToggle, what } → a ✓ button next to the input.
-  const field = (key, label, placeholder = "", type = "text", confirm = null) => (
+  // `copy` (optional): label for a copy button — always clickable, even when the
+  // input is disabled (running / Terminé), so the value can still be copied.
+  const field = (key, label, placeholder = "", type = "text", confirm = null, copy = null) => (
     <div className="flex flex-col gap-1">
       <label className="text-xs text-slate-400 font-medium">{label}</label>
       <div className="flex gap-2">
@@ -89,6 +145,11 @@ export default function AcheminementCard({
                    disabled:opacity-50 disabled:cursor-not-allowed
                    transition-colors"
       />
+      {copy && String(ach[key] ?? "").trim() && (
+        <span className="self-center">
+          <CopyButton text={String(ach[key]).trim()} what={copy} />
+        </span>
+      )}
       {confirm && (
         <ConfirmButton
           what={confirm.what}
@@ -106,7 +167,9 @@ export default function AcheminementCard({
   };
 
   const isDone = status === "done";
-  const isRunning = [
+  // A "running" status only counts while the app is actually running: after a
+  // restart a sent LTA keeps its "Déjà envoyé" badge but must stay launchable.
+  const hasRunningStatus = [
     "running",
     "captcha-waiting",
     "filling-form",
@@ -116,7 +179,12 @@ export default function AcheminementCard({
     "portnet-accepted",
     "badr-downloading",
   ].includes(status);
+  const isRunning = hasRunningStatus && isGlobalRunning;
+  // Already sent to PortNet, follow-up interrupted → Lancer only resumes it.
+  const resumeOnly = isResumableSubmitted(ach) && !isRunning;
   const isError = status === "error" || status === "weight-mismatch";
+  // Réf DS from PortNet acceptance: live (progress event) or saved checkpoint.
+  const refDs = formatRefDs(declarationRef || ach.automationState?.badrRef || "");
   const isWaitingSignature = status === "partiel-waiting-signature";
 
   // Obligatory fields (scellés, nb contenant, poids total, valeur totale).
@@ -235,9 +303,10 @@ export default function AcheminementCard({
             </p>
           </div>
           {refNumber && (
-            <p className="text-xs text-emerald-400 font-mono mt-0.5">
-              Réf: {refNumber}
-            </p>
+            <div className="flex items-center gap-1.5 mt-0.5">
+              <p className="text-xs text-emerald-400 font-mono">Réf: {refNumber}</p>
+              <CopyButton text={refNumber} what="la réf. LTA" />
+            </div>
           )}
         </div>
         <StatusBadge status={status} nextVol={nextVol} />
@@ -362,8 +431,8 @@ export default function AcheminementCard({
 
       {/* ── Form fields ────────────────────────────────────────────────────── */}
       <div className="grid grid-cols-2 gap-2">
-        {field("scelle1", "Scellé #1", "ex: SN123456")}
-        {field("scelle2", "Scellé #2", "ex: SN789012")}
+        {field("scelle1", "Scellé #1", "ex: SN123456", "text", null, "le scellé #1")}
+        {field("scelle2", "Scellé #2", "ex: SN789012", "text", null, "le scellé #2")}
         {field("nombreContenant", "Nb. contenant", "ex: 3", "number", {
           what: "Nb. contenant",
           ok: colisOk,
@@ -433,6 +502,26 @@ export default function AcheminementCard({
             ? "Lieu de chargement (requis, commun à tous les vols)"
             : "Lieu de chargement (optionnel)",
           "ex: ABU DHABI INTERNATIONAL",
+        )}
+
+        {/* Réf DS given by PortNet on acceptance ("8511 X") — read-only + copy */}
+        {!ach.partiel && refDs && (
+          <div className="flex flex-col gap-1 col-span-2">
+            <label className="text-xs text-slate-400 font-medium">
+              Réf DS (acceptée PortNet)
+            </label>
+            <div className="flex gap-2 items-center">
+              <input
+                type="text"
+                readOnly
+                value={refDs}
+                onFocus={(e) => e.target.select()}
+                className="flex-1 min-w-0 bg-slate-900 border border-emerald-700/60 rounded px-2.5 py-1.5
+                           text-sm font-mono text-emerald-300"
+              />
+              <CopyButton text={refDs} what="la réf. DS" />
+            </div>
+          </div>
         )}
 
         {/* Currency + Value inline */}
@@ -768,7 +857,9 @@ export default function AcheminementCard({
           )}
           {isDone && !ach.partiel && (badrOffline || ach.automationState?.badrManual) && (
             <p className="text-[11px] text-emerald-300 bg-emerald-900/20 border border-emerald-700/40 rounded px-2 py-1">
-              ✓ Acceptée sur PortNet — déclarez les scellés manuellement sur BADR.
+              ✓ Acceptée sur PortNet
+              {refDs ? ` — Réf DS ${refDs}` : ""}
+              {" "}— déclarez les scellés manuellement sur BADR.
             </p>
           )}
           <div className="mt-1 flex gap-2">
@@ -781,14 +872,17 @@ export default function AcheminementCard({
                 isRunning ||
                 isDone ||
                 (!!ach.refMismatch && !ach.manifestRef) ||
-                !!ach.mawbMismatch ||
-                (hasMissingRequired && !isRunning) ||
-                valueBlocked ||
-                unconfirmed.length > 0 ||
-                !!offlineIssue
+                (!resumeOnly &&
+                  (!!ach.mawbMismatch ||
+                    (hasMissingRequired && !isRunning) ||
+                    valueBlocked ||
+                    unconfirmed.length > 0 ||
+                    !!offlineIssue))
               }
               title={
-                ach.mawbMismatch
+                resumeOnly
+                  ? "Déjà envoyé à PortNet — reprend seulement le suivi du statut (pas de nouvel envoi)"
+                  : ach.mawbMismatch
                   ? ach.mawbMismatch
                   : valueBlocked
                     ? valueIssue.message
@@ -807,7 +901,13 @@ export default function AcheminementCard({
                   : "bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white shadow-md disabled:opacity-50 disabled:cursor-not-allowed"
             }`}
             >
-              {isRunning ? "En cours…" : isError ? "↺ Réessayer" : "Lancer"}
+              {isRunning
+                ? "En cours…"
+                : resumeOnly
+                  ? "↻ Reprendre le suivi PortNet"
+                  : isError
+                    ? "↺ Réessayer"
+                    : "Lancer"}
             </button>
             {/* Partiel: manual MAWB re-extraction (auto re-scans never re-extract). */}
             {ach.partiel && (

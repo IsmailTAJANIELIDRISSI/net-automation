@@ -81,6 +81,18 @@ export function getBadrOfflineIssue(ach, badrOffline) {
   return null;
 }
 
+/**
+ * Already sent to PortNet but not finished (e.g. the PC was switched off while
+ * the app followed the request): launching it only resumes the PortNet status
+ * follow-up (and the "acceptée" step) — nothing is re-submitted, so the
+ * field / ✓ checks don't apply. A rejected/failed one (phase "error") is not.
+ */
+export function isResumableSubmitted(ach) {
+  const st = ach?.automationState;
+  if (!st?.portnetRef || ach?.partiel) return false;
+  return !["badr_done", "partiel_done", "error"].includes(st.phase);
+}
+
 /** Labels of what a partiel LTA still needs confirmed; [] = OK (or not partiel). */
 export function getPartielUnconfirmed(ach) {
   if (!ach?.partiel) return [];

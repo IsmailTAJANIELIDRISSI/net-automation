@@ -8,6 +8,7 @@ import {
   getValueRangeIssue,
   getUnconfirmed,
   getBadrOfflineIssue,
+  isResumableSubmitted,
 } from "./requiredFields.js";
 
 /**
@@ -31,6 +32,10 @@ const NON_LAUNCHABLE_PHASES = new Set([
 /** LTAs ready to be launched now: complete fields, no ref mismatch, not terminal/waiting. */
 function computeLaunchable(list, badrOffline = false) {
   return (list || []).filter((a) => {
+    if (a.refMismatch && !a.manifestRef) return false;
+    // Already sent to PortNet (e.g. app/PC restarted mid follow-up): only the
+    // status follow-up resumes — no re-submit, so no field / ✓ check.
+    if (isResumableSubmitted(a)) return true;
     if (a.refMismatch) return false;
     // TEMPORARY (BADR down): partiel refused, DS needs the séquence on the card.
     if (getBadrOfflineIssue(a, badrOffline)) return false;
@@ -335,6 +340,18 @@ export default function App() {
     const final = await offerDeleteDone(scanned, selected);
     setAcheminements(final);
     setStatuses(statusesFromScan(final));
+
+    // LTAs already sent to PortNet whose follow-up was cut (app closed / PC
+    // switched off) → resume following their PortNet status automatically.
+    const resumable = final.filter(isResumableSubmitted);
+    if (resumable.length > 0 && !runInProgressRef.current) {
+      addLog(
+        "info",
+        "UI",
+        `Reprise automatique du suivi PortNet pour ${resumable.length} LTA déjà envoyé(s) : ${resumable.map((a) => a.name).join(", ")} — résolvez le CAPTCHA PortNet si demandé.`,
+      );
+      startBatchRef.current?.(resumable, selected);
+    }
   }, [offerDeleteDone]);
 
   // ── Refresh (re-scan current folder) ──────────────────────────────────────
@@ -675,19 +692,26 @@ export default function App() {
       return;
     }
 
+    await startBatch(pending, folderPath);
+  }, [acheminements, folderPath, badrOffline]);
+
+  // Batch run (submit + PortNet follow-up) of `list`, then offer to delete the
+  // finished folders. Used by "Tout lancer" and by the automatic resume above.
+  const startBatch = async (list, currentFolder) => {
+    if (runInProgressRef.current || !list?.length) return;
     setIsRunning(true);
     runInProgressRef.current = true;
     addLog("info", "UI", "Lancement batch: soumission + suivi Portnet…");
     try {
-      const result = await window.api.runAllAutomation(pending);
+      const result = await window.api.runAllAutomation(list);
       if (!result.success) {
         addLog("error", "UI", `Échec batch: ${result.error || "inconnu"}`);
       }
 
       // Batch done — offer to delete fully-done folders. Any folder added during
       // the run stays as an editable, un-launched card for the operator.
-      if (folderPath) {
-        const scanned = await window.api.scanFolder(folderPath);
+      if (currentFolder) {
+        const scanned = await window.api.scanFolder(currentFolder);
         const doneFolders = scanned
           .filter((a) => {
             const p = a.automationState?.phase;
@@ -703,7 +727,7 @@ export default function App() {
               "UI",
               `${deleted.length} dossier(s) supprimé(s) — actualisation…`,
             );
-            const rescanned = await window.api.scanFolder(folderPath);
+            const rescanned = await window.api.scanFolder(currentFolder);
             setAcheminements(rescanned);
             setStatuses(statusesFromScan(rescanned));
           }
@@ -715,7 +739,10 @@ export default function App() {
       setIsRunning(false);
       runInProgressRef.current = false;
     }
-  }, [acheminements, folderPath, badrOffline]);
+  };
+  // Latest startBatch for callbacks created earlier (handleSelectFolder).
+  const startBatchRef = useRef(null);
+  startBatchRef.current = startBatch;
 
   // ── Helper: add a local log entry ─────────────────────────────────────────
   const addLog = (level, context, message) => {
@@ -914,6 +941,7 @@ export default function App() {
                         status={statuses[ach.id]?.status ?? "idle"}
                         error={statuses[ach.id]?.error}
                         nextVol={statuses[ach.id]?.nextVol}
+                        declarationRef={statuses[ach.id]?.declarationRef}
                         isGlobalRunning={isRunning}
                         shipperLoading={shipperLoadingIds.has(ach.id)}
                         badrOffline={badrOffline}

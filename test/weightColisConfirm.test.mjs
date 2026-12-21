@@ -47,3 +47,19 @@ test("BADR offline: DS needs the séquence, partiel refused; online: no rule", (
   assert.equal(getBadrOfflineIssue({ ...ds, sequenceNumber: "" }, false), null);
   assert.equal(getBadrOfflineIssue({ ...ds, partiel: true }, false), null);
 });
+
+import { isResumableSubmitted } from "../src/ui/requiredFields.js";
+
+test("restart mid follow-up: a sent, unfinished DS LTA is resumable", () => {
+  const sent = (phase, extra = {}) => ({
+    ...ds,
+    automationState: { phase, portnetRef: "DSC-1", ...extra },
+  });
+  assert.equal(isResumableSubmitted(sent("portnet_submitted")), true);
+  assert.equal(isResumableSubmitted(sent("portnet_sent_waiting")), true);
+  assert.equal(isResumableSubmitted(sent("portnet_accepted", { badrRef: "8511X" })), true);
+  assert.equal(isResumableSubmitted(sent("badr_done")), false); // finished
+  assert.equal(isResumableSubmitted(sent("error")), false); // rejected / failed
+  assert.equal(isResumableSubmitted({ ...ds, automationState: { phase: "badr_checked" } }), false);
+  assert.equal(isResumableSubmitted({ ...sent("portnet_submitted"), partiel: true }), false);
+});

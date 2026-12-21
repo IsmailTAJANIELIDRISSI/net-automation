@@ -6,7 +6,7 @@
  * - Streams automation logs to the renderer in real-time
  */
 
-const { app, BrowserWindow, ipcMain, dialog, shell } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, shell, clipboard } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
@@ -111,6 +111,11 @@ ipcMain.handle("zoom:get", () => currentZoom);
 ipcMain.handle("zoom:step", (_event, action) => stepZoom(action));
 // TEMPORARY: the UI shows the "BADR désactivé" banner + requires séquence/✓.
 ipcMain.handle("app:badr-offline", () => BADR_OFFLINE);
+// Copy a value (Réf LTA, Réf DS) to the system clipboard — card copy buttons.
+ipcMain.handle("clipboard:write", (_event, text) => {
+  clipboard.writeText(String(text ?? ""));
+  return true;
+});
 
 // ── Window ────────────────────────────────────────────────────────────────────
 function createWindow() {
@@ -940,9 +945,12 @@ async function notifyAcceptedBadrOffline(acheminement, badrRef) {
     normalizeLotReference(acheminement?.refNumber) ||
     "";
   const ref = String(badrRef || "");
-  const dsSerie = ref
-    ? BADRDsCombineFinalize.formatDsSerie(ref.slice(0, -1), ref.slice(-1))
-    : "";
+  // Référence DS as used to rename the files: série padded to 7 digits + clé
+  // ("8511X" → "0008511X"). Falls back to the raw PortNet ref if unparsable.
+  const dsSerie =
+    (ref
+      ? BADRDsCombineFinalize.formatDsSerie(ref.slice(0, -1), ref.slice(-1))
+      : "") || ref.toUpperCase();
   const s1 = scelle1 || achData?.scelle1 || "";
   const s2 = scelle2 || achData?.scelle2 || "";
   const subject = buildAcheminementSubject(
@@ -955,16 +963,17 @@ async function notifyAcceptedBadrOffline(acheminement, badrRef) {
     phase: "badr_done",
     badrRef,
     badrManual: true, // BADR NOT done by the app — scellés to declare by hand
+    dsSerie,
     completedAt: new Date().toISOString(),
     error: null,
   });
 
   await sendNotification({
-    subject: `${subject}${dsSerie ? ` - ${dsSerie}` : ""} — scellés à déclarer sur BADR`,
+    subject: `${subject}${dsSerie ? ` — Réf DS ${dsSerie}` : ""} — scellés à déclarer sur BADR`,
     text:
       `Bonjour,\n\n` +
-      `La DS Combinée de la LTA N° ${lotReference || "—"} a été ACCEPTÉE sur PortNet.\n` +
-      (dsSerie ? `Réf. DS série : ${dsSerie}\n` : "") +
+      `La DS Combinée de la LTA N° ${lotReference || "—"} a été ACCEPTÉE sur PortNet.\n\n` +
+      (dsSerie ? `Référence DS : ${dsSerie}\n` : "") +
       (s1 || s2 ? `Scellés : ${[s1, s2].filter(Boolean).join(" / ")}\n` : "") +
       `\nBADR est désactivé temporairement dans l'application : ` +
       `merci de déclarer les scellés manuellement sur BADR.\n\n-- MedAfrica --`,
@@ -3746,6 +3755,14 @@ async function scanSingleAcheminement(rootFolderPath, entryName) {
     currency: mergedCurrency,
     totalValue: mergedTotalValue,
     valueRangeAck: saved.valueRangeAck ?? false,
+    // Operator ✓ snapshots — must come back after a restart (they void
+    // themselves in the UI if the value changed since).
+    valueConfirmed: saved.valueConfirmed ?? null,
+    fretConfirmed: saved.fretConfirmed ?? null,
+    shipperConfirmed: saved.shipperConfirmed ?? null,
+    qteConfirmed: saved.qteConfirmed ?? null,
+    poidsConfirmed: saved.poidsConfirmed ?? null,
+    colisConfirmed: saved.colisConfirmed ?? null,
     _editedFields: Array.isArray(saved._editedFields)
       ? saved._editedFields
       : [],
