@@ -200,6 +200,14 @@ function createWindow() {
 
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
+  // Fresh start: clear OUR OWN pacing counters so a restart never inherits a
+  // self-imposed lock-out (login/item counters, self pause). A pause BADR itself
+  // set (real 429 / refusal) is kept. See badrPacing.resetSelfPacing().
+  if (!BADR_OFFLINE) {
+    badrPacing.resetSelfPacing().catch((e) =>
+      envLog.warn(`resetSelfPacing au démarrage: ${e.message}`),
+    );
+  }
   createWindow();
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

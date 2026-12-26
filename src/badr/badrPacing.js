@@ -276,7 +276,7 @@ class BADRPacing extends EventEmitter {
   }
 
   /** Stop ALL BADR activity for `ms` (every app), log it and notify. */
-  async pauseBadr(reason, ms = this.cfg.blockCooldownMs, detail = "") {
+  async pauseBadr(reason, ms = this.cfg.blockCooldownMs, detail = "", kind = "badr") {
     const until = this.now() + ms;
     let isNew = false;
     await this._withState((st) => {
@@ -286,6 +286,9 @@ class BADRPacing extends EventEmitter {
         st.blockedReason = reason;
         st.blockedAt = this.now();
         st.blockedDetail = String(detail).slice(0, 300);
+        // "badr" = BADR itself pushed back (429/refused) → survives a restart.
+        // "self" = our own throttle → cleared on the next app start (resetSelfPacing).
+        st.blockedKind = kind;
       }
     });
     this._logLine("PAUSE", reason, `${Math.round(ms / 60000)} min | ${detail}`);
@@ -312,8 +315,31 @@ class BADRPacing extends EventEmitter {
           : `connexion BADR refusée/coupée (${kind})`,
         this.cfg.blockCooldownMs,
         detail,
+        "badr",
       );
     }
+  }
+
+  /**
+   * Clear OUR OWN pacing accumulators so a restart never inherits a lock-out.
+   * Wipes the login / item counters and a self-imposed pause. A pause set
+   * because BADR itself pushed back (blockedKind "badr": a real 429 / refusal)
+   * is kept — that one reflects BADR's own limit, not ours. Call once at startup.
+   */
+  async resetSelfPacing() {
+    return this._withState((st) => {
+      st.logins = [];
+      st.items = [];
+      st.lastExpiryRelogin = 0;
+      st.lastItemEndAt = 0;
+      if (st.blockedUntil > this.now() && st.blockedKind !== "badr") {
+        st.blockedUntil = 0;
+        st.blockedReason = "";
+        st.blockedAt = 0;
+        st.blockedDetail = "";
+        st.blockedKind = "";
+      }
+    });
   }
 
   /** Error thrown by a page action: is it a sign of blocking? */
@@ -408,25 +434,22 @@ class BADRPacing extends EventEmitter {
 
   // ── Logins ──────────────────────────────────────────────────────────────
 
-  /** Before every login: ≤ N per 15 min; a quick second attempt waits 30–60 s. */
+  /**
+   * Before every login. A quick second login just waits 30–60 s so two logins
+   * aren't back-to-back. The old "max N logins per 15 min" HARD LOCK-OUT was
+   * removed: it survived restarts and blocked the operator after a few app
+   * restarts. We no longer self-block on login count — only a real BADR
+   * push-back (429 / refused, via reportSignal) pauses BADR.
+   */
   async beforeLogin(reason = "connexion") {
     this.assertNotPaused();
     const verdict = await this._withState((st) => {
       const now = this.now();
       st.logins = (st.logins || []).filter((t) => now - t < 15 * 60000);
-      if (st.logins.length >= this.cfg.maxLoginsPer15Min) return "too-many";
       const last = st.logins[st.logins.length - 1] || 0;
       st.logins.push(now);
       return now - last < 5 * 60000 ? "recent" : "ok";
     });
-    if (verdict === "too-many") {
-      await this.pauseBadr(
-        `${this.cfg.maxLoginsPer15Min} connexions BADR en 15 min`,
-        15 * 60000,
-        reason,
-      );
-      this.assertNotPaused();
-    }
     if (verdict === "recent") {
       const ms = this._ms("login", this.cfg.loginPauseMs);
       log.info(`Nouvelle connexion BADR (${reason}) — pause ${Math.round(ms / 1000)} s avant`);
@@ -435,22 +458,16 @@ class BADRPacing extends EventEmitter {
     this._logLine("LOGIN", reason);
   }
 
-  /** Session expired → re-login at most once per reloginMinGapMs. */
+  /**
+   * Session expired → re-login. Two expiries close together used to HARD-PAUSE
+   * BADR (lock-out); that is gone so the operator is never blocked. We just note
+   * it and keep the normal 30–60 s spacing before the re-login.
+   */
   async beforeExpiryRelogin() {
     this.assertNotPaused();
-    const tooSoon = await this._withState((st) => {
-      const now = this.now();
-      if (st.lastExpiryRelogin && now - st.lastExpiryRelogin < this.cfg.reloginMinGapMs) return true;
-      st.lastExpiryRelogin = now;
-      return false;
+    await this._withState((st) => {
+      st.lastExpiryRelogin = this.now();
     });
-    if (tooSoon) {
-      await this.pauseBadr(
-        "session BADR expirée deux fois en peu de temps (autre session sur ce compte ?)",
-        this.cfg.reloginMinGapMs,
-      );
-      this.assertNotPaused();
-    }
     await this._pause("login", this._ms("login", this.cfg.loginPauseMs), "re-login");
   }
 

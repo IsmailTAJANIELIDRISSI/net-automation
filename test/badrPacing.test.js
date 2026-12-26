@@ -171,21 +171,46 @@ test("the pause is shared: another app on the same dir sees it", async () => {
   assert.equal(b.isPaused(), true);
 });
 
-test("logins: quick second one waits 30–60 s, a 4th in 15 min pauses BADR", async () => {
+test("logins: quick second one waits 30–60 s, many logins never lock BADR out", async () => {
   const { p, pauses, advance } = make();
   await p.beforeLogin();
   assert.equal(pauses.length, 0);
   await p.beforeLogin();
   assert.ok(pauses[0].ms >= 30000 && pauses[0].ms <= 60000);
   advance(6 * 60000);
+  // Several more logins in the 15-min window: the self-imposed lock-out was
+  // removed, so BADR is never paused by our own login count.
   await p.beforeLogin();
-  await assert.rejects(p.beforeLogin(), (e) => isPausedError(e));
+  await p.beforeLogin();
+  await p.beforeLogin();
+  assert.equal(p.isPaused(), false);
 });
 
-test("session expired twice within 10 min → no second re-login, BADR paused", async () => {
-  const { p } = make();
+test("session expired twice quickly → re-login spaced, BADR never locked out", async () => {
+  const { p, pauses } = make();
   await p.beforeExpiryRelogin();
-  await assert.rejects(p.beforeExpiryRelogin(), /expirée deux fois/);
+  await p.beforeExpiryRelogin();
+  assert.equal(p.isPaused(), false); // no self-lock-out on re-login
+  // each re-login still waits the normal 30–60 s login spacing
+  const logins = pauses.filter((e) => e.kind === "login");
+  assert.equal(logins.length, 2);
+  assert.ok(logins.every((e) => e.ms >= 30000 && e.ms <= 60000));
+});
+
+test("resetSelfPacing: a restart clears our counters + self pause, keeps a BADR 429 pause", async () => {
+  const { p, advance } = make();
+  // A self-imposed pause is cleared on restart…
+  await p.pauseBadr("test self", 60000, "", "self");
+  assert.equal(p.isPaused(), true);
+  await p.resetSelfPacing();
+  assert.equal(p.isPaused(), false);
+  // …but a real BADR push-back (429) survives a restart.
+  await p.reportSignal("http429", "429");
+  assert.equal(p.isPaused(), true);
+  await p.resetSelfPacing();
+  assert.equal(p.isPaused(), true);
+  advance(config.badrPacing.blockCooldownMs + 1000);
+  assert.equal(p.isPaused(), false);
 });
 
 test("items: one at a time, 8–20 s between two, nested item just runs", async () => {
