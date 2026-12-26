@@ -5,6 +5,12 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-26 — "LTA done" email: add the Lieu de chargement
+
+**Need:** the email sent when an LTA is handled must also carry the LTA's lieu from `acheminement.json` (e.g. "JEDDAH K/ABDUL A") — in the subject and in the content.
+
+**Done (`electron/main.js`):** `getLieuChargementForEmail` (card `lieuChargement` → `lotInfo.lieuChargement`, "" if unknown), added to the DS Combinée done mail (subject suffix + body line `Lieu de chargement : …`). Nothing added when empty.
+
 ## 2026-12-18 — BADR pacing tuned: +2–5 min per LTA
 
 **Need:** the first defaults added about 5–6 min per LTA. The target is +2–5 min.
