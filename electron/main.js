@@ -1479,13 +1479,16 @@ async function finalizeAcceptedOnBadrImpl(acheminement, badrRef) {
     // 30100020260008511X → "0008511X"), in the subject and the body.
     const dsRef = lotReference || badrRef;
     const dsSerie = BADRDsCombineFinalize.formatDsSerie(parsedSerie, parsedCle);
+    const lieu = getLieuChargementForEmail(achData, acheminement);
     const subject = buildAcheminementSubject(folderName, "DS Combinée", dsRef);
     await sendNotification({
-      subject: dsSerie ? `${subject} - ${dsSerie}` : subject,
+      subject:
+        subject + (dsSerie ? ` - ${dsSerie}` : "") + (lieu ? ` - ${lieu}` : ""),
       text:
         `Bonjour,\n\n` +
         `Veuillez trouver ci-joint la déclaration DS Combinée (entrée marchandise) pour la LTA N° ${dsRef}.\n` +
         (dsSerie ? `Réf. DS série : ${dsSerie}\n` : "") +
+        (lieu ? `Lieu de chargement : ${lieu}\n` : "") +
         `\n-- MedAfrica --`,
       attachments: dsPdfPath ? [{ path: dsPdfPath }] : [],
     }).catch(() => {});
@@ -3073,6 +3076,20 @@ function acheminementOrdinal(folderName) {
   if (!m) return null;
   const n = parseInt(m[1], 10);
   return `${n}${n === 1 ? "er" : "éme"} acheminement`;
+}
+
+// "Lieu de chargement" of the LTA (acheminement.json → lieuChargement, e.g.
+// "JEDDAH K/ABDUL A"), for the "LTA done" emails. Card value first, then the
+// lot info saved by the automation. "" when unknown.
+function getLieuChargementForEmail(achData, acheminement) {
+  return String(
+    achData?.lieuChargement ||
+      acheminement?.lieuChargement ||
+      achData?.automationState?.lotInfo?.lieuChargement ||
+      "",
+  )
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function buildAcheminementSubject(folderName, typeLabel, ref) {
