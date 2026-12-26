@@ -4,8 +4,26 @@ const config = require("../config/config");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
+const { acceptBadrDialogs } = require("./tabNav");
+const { isF5Error } = require("./badrF5");
 
 const log = createLogger("BADRDsCombineFinalize");
+
+// ── BADR session-error sentinel (same contract as badrDumNormalPartiel) ──────
+// Thrown when F5 refused/challenged a request of a finalize step after the
+// Accueil recovery ran — the caller retries from Accueil on a fresh state.
+class BadrSessionError extends Error {
+  constructor(msg) {
+    super(msg);
+    this.name = "BadrSessionError";
+  }
+}
+
+/** Hard-stop F5 kinds: the whole run must stop (cooldown persisted). */
+const HARD_STOP_F5_KINDS = ["fuse", "sticky", "session", "ipblock", "login"];
+
+const isHardStopF5 = (err) =>
+  isF5Error(err) && HARD_STOP_F5_KINDS.includes(err.kind);
 
 /** Retry n (1-based) of a BADR request → wait ≈30 s, 2 min, 5 min first. */
 async function backoff(page, attempt, what) {
@@ -55,6 +73,130 @@ class BADRDsCombineFinalize {
     return base.replace(/(\.pdf)?$/i, `${tail}.pdf`);
   }
 
+  // ── Flow-level protections (same rules as badrDumNormalPartiel._guardStep) ──
+
+  /** Progress signal (DS PDF printed / scellés confirmed / signed DUM pulled):
+   *  resets the F5 refusal fuse + cooldown file, like a signed DUM does. */
+  async _noteProgress() {
+    if (this.badrConn && typeof this.badrConn.noteProgress === "function") {
+      await this.badrConn.noteProgress().catch(() => {});
+    }
+  }
+
+  /**
+   * Popup pages are fresh Playwright Pages: route them through the pacing proxy
+   * (think pauses, rate cap, action journal, CDP human input — same as the main
+   * page) and attach the two watchers the main page already has: the dialog
+   * acceptor (Playwright auto-DISMISSES confirm() when no listener is attached)
+   * and the F5 response watcher (so a refusal inside the popup feeds
+   * conn.f5Since / the fuse). Idempotent: wrap() returns the same proxy,
+   * acceptBadrDialogs / watchF5Responses keep per-page guards.
+   */
+  _registerPopup(popup) {
+    if (!popup) return popup;
+    const raw = pacing.unwrap(popup);
+    const paced = pacing.wrap(raw);
+    if (this.badrConn && typeof this.badrConn.watchF5Responses === "function") {
+      try {
+        this.badrConn.watchF5Responses(raw);
+      } catch {
+        /* watcher registration is best effort */
+      }
+    }
+    acceptBadrDialogs(raw);
+    return paced;
+  }
+
+  /**
+   * Wait for a popup/download event, but stop at once when F5 refused the
+   * request that was supposed to produce it (rules R14/R15: never wait out the
+   * stuck DOM on a refused AJAX call). Returns the event value, or throws
+   * BadrSessionError — _guardStep then runs the Accueil recovery.
+   */
+  async _waitEventOrF5(popup, event, timeoutMs, sinceMs) {
+    const evt = popup.waitForEvent(event, { timeout: timeoutMs });
+    const conn = this.badrConn;
+    if (!conn || typeof conn.f5Since !== "function") return evt;
+    let settled = false;
+    evt.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    const deadline = Date.now() + timeoutMs;
+    while (!settled && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 500));
+      if (conn.f5Since(sinceMs)) {
+        throw new BadrSessionError(`F5 abort pendant: attente ${event}`);
+      }
+    }
+    return evt;
+  }
+
+  /**
+   * Wraps a finalize step with the F5 rules (HUMAN_BEHAVIOUR_SPEC §11, R14/R15 —
+   * same contract as badrDumNormalPartiel._guardStep):
+   *  - hard-stop F5 error (fuse / sticky / session / ipblock / login) → persist
+   *    the cooldown via noteF5Stop then rethrow (the whole run stops);
+   *  - the step throws OR returns while F5 refused/challenged one of its
+   *    requests → ONE Accueil recovery (recoverAfterF5), then BadrSessionError —
+   *    never retry on the stuck DOM (the PrimeFaces callback never fired);
+   *  - plain errors pass through unchanged.
+   */
+  async _guardStep(label, stepFn) {
+    const conn = this.badrConn || null;
+    const stepStart = Date.now();
+    const f5Hit = () =>
+      !!(conn && typeof conn.f5Since === "function" && conn.f5Since(stepStart));
+    const abortF5 = async (phase) => {
+      log.warn(
+        `F5 a refusé la requête ${phase} « ${label} » — abandon de l'étape (récupération Accueil / reload, règles F5)…`,
+        {
+          supportId:
+            conn?.lastF5ChallengeInfo?.supportId ||
+            conn?.lastF5XhrInfo?.supportId ||
+            conn?.lastSupportId ||
+            "?",
+        },
+      );
+      if (conn && typeof conn.recoverAfterF5 === "function") {
+        try {
+          await conn.recoverAfterF5(`${label} (${phase})`);
+        } catch (recErr) {
+          if (isHardStopF5(recErr)) throw recErr;
+          log.warn("F5 recovery could not reach Accueil — aborting the step", {
+            error: String(recErr?.message || recErr).split("\n")[0],
+          });
+        }
+      }
+      throw new BadrSessionError(`F5 abort ${phase}: ${label}`);
+    };
+    let result;
+    const prevStepStart = this._stepStart;
+    this._stepStart = stepStart; // inner poll loops compare conn.f5Since(this._stepStart)
+    try {
+      result = await stepFn();
+    } catch (err) {
+      if (isHardStopF5(err)) {
+        if (conn && typeof conn.noteF5Stop === "function") {
+          await conn.noteF5Stop(err).catch(() => {});
+        }
+        throw err;
+      }
+      if (isF5Error(err) || f5Hit()) await abortF5("pendant");
+      throw err;
+    } finally {
+      this._stepStart = prevStepStart;
+    }
+    // Post-step: an F5 refusal answered the AJAX call of this step (the
+    // PrimeFaces callback never fired) → abort, never continue.
+    if (f5Hit()) await abortF5("après");
+    return result;
+  }
+
   async processFinalization(
     bureau,
     regime,
@@ -96,7 +238,30 @@ class BADRDsCombineFinalize {
   }
 
   // 1. Download Autorisation d'Entree
+  //    Public entry: F5-guarded (refusal → one Accueil recovery + BadrSessionError).
   async downloadAutorisationEntree(
+    bureau,
+    regime,
+    annee,
+    serie,
+    cle,
+    ltaRank = "",
+    lotReference = "",
+  ) {
+    return this._guardStep("finalize_pdf", () =>
+      this._downloadAutorisationEntreeImpl(
+        bureau,
+        regime,
+        annee,
+        serie,
+        cle,
+        ltaRank,
+        lotReference,
+      ),
+    );
+  }
+
+  async _downloadAutorisationEntreeImpl(
     bureau,
     regime,
     annee,
@@ -161,16 +326,21 @@ class BADRDsCombineFinalize {
     // Retry popup up to 3× with 20s each — avoids the outer 120s timeout on transient BADR UI flakiness
     let popup = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
+      const attemptStart = this._stepStart || Date.now();
       try {
         [popup] = await Promise.all([
-          page.waitForEvent("popup", { timeout: 20000 }),
+          this._waitEventOrF5(page, "popup", 20000, attemptStart),
           declarationLink.click(),
         ]);
         break;
-      } catch {
+      } catch (err) {
+        // F5 refused the click's AJAX call → stop retrying at once; the flow
+        // guard recovers to Accueil instead of hammering the blocked session.
+        if (err instanceof BadrSessionError) throw err;
         log.warn(
           `Déclaration popup attempt ${attempt}/3 failed`,
         );
+        if (this.badrConn?.f5Since?.(attemptStart)) throw err;
         if (attempt < 3) await backoff(page, attempt, "Popup Déclaration");
       }
     }
@@ -198,6 +368,9 @@ class BADRDsCombineFinalize {
       );
     }
 
+    // Popup pages are fresh Playwright Pages: pace + humanise them through the
+    // same proxy as the main page and attach the dialog + F5 watchers.
+    popup = this._registerPopup(popup);
     // A popup page is a fresh Playwright Page — it does NOT inherit
     // setDefaultTimeout(config.timeout) from `this.page`; without this it silently
     // falls back to Playwright's built-in 30s default, which is too short for a
@@ -257,10 +430,12 @@ class BADRDsCombineFinalize {
 
     // Click the link triggers another popup?
     // "what we do hereif we found this we click on the link ... to go to the declaration so when clicking a new popup appear"
-    const [detailPopup] = await Promise.all([
-      popup.waitForEvent("popup"),
+    const linkStart = this._stepStart || Date.now();
+    const [detailPopupRaw] = await Promise.all([
+      this._waitEventOrF5(popup, "popup", config.timeout, linkStart),
       targetLink.click(),
     ]);
+    const detailPopup = this._registerPopup(detailPopupRaw);
 
     detailPopup.setDefaultTimeout(config.timeout); // see popup.setDefaultTimeout above
     await detailPopup.waitForLoadState("domcontentloaded");
@@ -313,13 +488,21 @@ class BADRDsCombineFinalize {
     const MAX_DOWNLOAD_ATTEMPTS = 3;
     let download = null;
     for (let attempt = 1; attempt <= MAX_DOWNLOAD_ATTEMPTS; attempt++) {
+      const attemptStart = this._stepStart || Date.now();
       try {
         [download] = await Promise.all([
-          detailPopup.waitForEvent("download", { timeout: DOWNLOAD_TIMEOUT_MS }),
+          this._waitEventOrF5(
+            detailPopup,
+            "download",
+            DOWNLOAD_TIMEOUT_MS,
+            attemptStart,
+          ),
           imprimerButton.click(),
         ]);
         break;
       } catch (err) {
+        if (err instanceof BadrSessionError) throw err; // F5 → flow guard recovers
+        if (this.badrConn?.f5Since?.(attemptStart)) throw err; // F5 → flow guard recovers
         if (attempt >= MAX_DOWNLOAD_ATTEMPTS) throw err;
         log.warn(
           `Téléchargement non reçu (tentative ${attempt}/${MAX_DOWNLOAD_ATTEMPTS}): ${err.message} — nouvel essai…`,
@@ -350,6 +533,8 @@ class BADRDsCombineFinalize {
 
     await download.saveAs(downloadPath);
     log.info(`PDF successfully saved to ${downloadPath}`);
+    // A printed DS is real progress: resets the F5 refusal fuse.
+    await this._noteProgress();
 
     // Also save to system Downloads folder
     const systemDownloadsDir = path.join(os.homedir(), "Downloads");
@@ -368,7 +553,14 @@ class BADRDsCombineFinalize {
   }
 
   // 2. Declare Scelles
+  //    Public entry: F5-guarded (refusal → one Accueil recovery + BadrSessionError).
   async declarerScelles(bureau, regime, annee, serie, cle, scelle1, scelle2) {
+    return this._guardStep("scelles_ds_mead", () =>
+      this._declarerScellesImpl(bureau, regime, annee, serie, cle, scelle1, scelle2),
+    );
+  }
+
+  async _declarerScellesImpl(bureau, regime, annee, serie, cle, scelle1, scelle2) {
     const page = this.page;
     if (!scelle1 || !scelle2) {
       log.warn(
@@ -387,6 +579,7 @@ class BADRDsCombineFinalize {
     // a previous popup closes). On failure, refresh Accueil and re-expand.
     const MAX_MENU_RETRIES = 3;
     for (let menuAttempt = 1; menuAttempt <= MAX_MENU_RETRIES; menuAttempt++) {
+      const attemptStart = this._stepStart || Date.now();
       try {
         // Expand "DEDOUANEMENT"
         const dedouanementPanel = page.locator(
@@ -423,6 +616,8 @@ class BADRDsCombineFinalize {
 
         break; // menu navigation succeeded — exit retry loop
       } catch (menuErr) {
+        // F5 refused a click's AJAX call → stop at once; the flow guard recovers.
+        if (this.badrConn?.f5Since?.(attemptStart)) throw menuErr;
         if (menuAttempt >= MAX_MENU_RETRIES) throw menuErr;
         log.warn(
           `DEDOUANEMENT menu stuck (attempt ${menuAttempt}/${MAX_MENU_RETRIES}): ${menuErr.message}. Refreshing BADR Accueil and retrying...`,
@@ -452,7 +647,14 @@ class BADRDsCombineFinalize {
   // 3. Declare Scellés for DUM Normale Partiel
   //    Path: DEDOUANEMENT → Déclarer scellés  (a#_1225)
   //    instead of: DEDOUANEMENT → DS MEAD COMBINEE → Déclarer scellés DS MEAD combinée
+  //    Public entry: F5-guarded (refusal → one Accueil recovery + BadrSessionError).
   async declarerScellesPartiel(bureau, regime, serie, cle, scelle1, scelle2) {
+    return this._guardStep("scelles_partiel", () =>
+      this._declarerScellesPartielImpl(bureau, regime, serie, cle, scelle1, scelle2),
+    );
+  }
+
+  async _declarerScellesPartielImpl(bureau, regime, serie, cle, scelle1, scelle2) {
     const page = this.page;
     const annee = new Date().getFullYear().toString();
 
@@ -468,6 +670,7 @@ class BADRDsCombineFinalize {
 
     const MAX_MENU_RETRIES = 3;
     for (let menuAttempt = 1; menuAttempt <= MAX_MENU_RETRIES; menuAttempt++) {
+      const attemptStart = this._stepStart || Date.now();
       try {
         // Expand "DEDOUANEMENT"
         const dedouanementPanel = page.locator(
@@ -494,6 +697,8 @@ class BADRDsCombineFinalize {
 
         break;
       } catch (menuErr) {
+        // F5 refused a click's AJAX call → stop at once; the flow guard recovers.
+        if (this.badrConn?.f5Since?.(attemptStart)) throw menuErr;
         if (menuAttempt >= MAX_MENU_RETRIES) throw menuErr;
         log.warn(
           `DEDOUANEMENT menu stuck (attempt ${menuAttempt}/${MAX_MENU_RETRIES}): ${menuErr.message}. Refreshing BADR Accueil and retrying…`,
@@ -528,7 +733,13 @@ class BADRDsCombineFinalize {
   // Used AFTER the operator signs the DUM manually: the PDF saved during the run
   // is only provisional (pre-signature); this pulls the real registered document
   // for the email.
-  async printRegisteredDumByRef(
+  async printRegisteredDumByRef(bureau, regime, annee, serie, cle, opts) {
+    return this._guardStep("print_dum", () =>
+      this._printRegisteredDumByRefImpl(bureau, regime, annee, serie, cle, opts),
+    );
+  }
+
+  async _printRegisteredDumByRefImpl(
     bureau,
     regime,
     annee,
@@ -547,6 +758,7 @@ class BADRDsCombineFinalize {
     let popup = null;
     const MAX_MENU_RETRIES = 3;
     for (let attempt = 1; attempt <= MAX_MENU_RETRIES; attempt++) {
+      const attemptStart = this._stepStart || Date.now();
       try {
         const dedPanel = page.locator(
           'h3.ui-panelmenu-header:has-text("DEDOUANEMENT")',
@@ -577,11 +789,13 @@ class BADRDsCombineFinalize {
           .first();
         await rechLink.waitFor({ state: "visible", timeout: 15000 });
         [popup] = await Promise.all([
-          page.waitForEvent("popup", { timeout: 20000 }),
+          this._waitEventOrF5(page, "popup", 20000, attemptStart),
           rechLink.click(),
         ]);
         break;
       } catch (menuErr) {
+        // F5 refused a click's AJAX call → stop at once; the flow guard recovers.
+        if (this.badrConn?.f5Since?.(attemptStart)) throw menuErr;
         if (attempt >= MAX_MENU_RETRIES) throw menuErr;
         log.warn(
           `Menu "Rechercher par référence" bloqué (tentative ${attempt}/${MAX_MENU_RETRIES}): ${menuErr.message} — rafraîchissement Accueil…`,
@@ -594,6 +808,7 @@ class BADRDsCombineFinalize {
       }
     }
     if (!popup) throw new Error("Popup 'Rechercher par référence' non ouverte");
+    popup = this._registerPopup(popup);
     popup.setDefaultTimeout(config.timeout); // see the other popup.setDefaultTimeout above
     await popup.waitForLoadState("domcontentloaded");
     log.info("Popup 'Rechercher par référence' ouverte.");
@@ -621,8 +836,13 @@ class BADRDsCombineFinalize {
 
     // Find IMPRIMER (may render inside an iframe of the popup).
     const findImprimer = async (timeout = 30000) => {
+      const since = this._stepStart || Date.now();
       const deadline = Date.now() + timeout;
       while (Date.now() < deadline) {
+        // F5 refused the Valider AJAX call → abort now (flow guard recovers).
+        if (this.badrConn?.f5Since?.(since)) {
+          throw new BadrSessionError("F5 abort pendant: print_dum_imprimer");
+        }
         for (const ctx of [popup, ...popup.frames()]) {
           const btn = ctx
             .locator("a#secure_imprimer, a[id='secure_imprimer']")
@@ -636,14 +856,17 @@ class BADRDsCombineFinalize {
     const printBtn = await findImprimer();
 
     log.info("Impression de la déclaration enregistrée…");
+    const printStart = this._stepStart || Date.now();
     const [download] = await Promise.all([
-      popup.waitForEvent("download", { timeout: 60000 }),
+      this._waitEventOrF5(popup, "download", 60000, printStart),
       printBtn.click(),
     ]);
 
     const destPath = path.join(saveDir, `${saveName}.pdf`);
     await download.saveAs(destPath);
     log.info(`DUM enregistré (signé) sauvegardé: ${destPath}`);
+    // Signed DUM pulled = real progress: resets the F5 refusal fuse.
+    await this._noteProgress();
 
     // Copy to system Downloads too (non-fatal).
     try {
@@ -675,8 +898,13 @@ class BADRDsCombineFinalize {
       selectors,
       timeoutMs = 20000,
     ) => {
+      const since = this._stepStart || Date.now();
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
+        // F5 refused the AJAX call that should render the form → abort now.
+        if (this.badrConn?.f5Since?.(since)) {
+          throw new BadrSessionError("F5 abort pendant: scelles_form_wait");
+        }
         for (const ctx of contexts) {
           for (const selector of selectors) {
             const candidate = ctx.locator(selector).first();
@@ -789,6 +1017,7 @@ class BADRDsCombineFinalize {
         await field.waitFor({ state: "visible", timeout: 15000 });
         await field.fill("");
         await field.fill(value);
+        const clickStart = this._stepStart || Date.now();
         await formCtx
           .locator(
             "button#eciMain\\:btn_add_pince1, button[id$=':btn_add_pince1']",
@@ -800,6 +1029,10 @@ class BADRDsCombineFinalize {
         const deadline = Date.now() + 8000;
         while (Date.now() < deadline) {
           if ((await listOptionCount()) >= expectedCount) return;
+          // F5 refused the "+" AJAX call → never retry on the stuck form.
+          if (this.badrConn?.f5Since?.(clickStart)) {
+            throw new BadrSessionError("F5 abort pendant: scelles_add");
+          }
           await page.waitForTimeout(250);
         }
         log.warn(
@@ -838,6 +1071,7 @@ class BADRDsCombineFinalize {
     const btnConfirmer = formCtx
       .locator('a#secure_10, a:has-text("Confirmer")')
       .first();
+    const confirmStart = this._stepStart || Date.now();
     await btnConfirmer.click();
 
     // Check for success message
@@ -847,6 +1081,11 @@ class BADRDsCombineFinalize {
         timeout: 20000,
       })
       .catch(() => log.warn("Timeout waiting for message box."));
+    // F5 refused the Confirmer AJAX call: the message box never renders →
+    // abort + recover instead of reporting a plain declaration failure.
+    if (this.badrConn?.f5Since?.(confirmStart)) {
+      throw new BadrSessionError("F5 abort pendant: scelles_confirm");
+    }
 
     const msgBlock = await formCtx
       .locator("#form1\\:messages")
@@ -854,6 +1093,8 @@ class BADRDsCombineFinalize {
       .catch(() => "");
     if (msgBlock.includes("Opération effectuée avec succès")) {
       log.info("SUCCESS: Opération effectuée avec succès (Scellés declared)!");
+      // Scellés declared = real progress: resets the F5 refusal fuse.
+      await this._noteProgress();
     } else {
       log.error(
         `Possible error in Scellés declaration. Message Box Text:\n${msgBlock}`,
@@ -877,3 +1118,4 @@ class BADRDsCombineFinalize {
 }
 
 module.exports = BADRDsCombineFinalize;
+module.exports.BadrSessionError = BadrSessionError;

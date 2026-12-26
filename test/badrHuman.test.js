@@ -899,3 +899,195 @@ test("_clickNouveauIfClosed: click times out and the row is still closed → ret
     /Timeout 20000ms exceeded/,
   );
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// badrDsCombineFinalize: F5 flow guard, popup pacing / dialog / F5 wiring
+// ─────────────────────────────────────────────────────────────────────────────
+
+const BADRDsCombineFinalize = require("../src/badr/badrDsCombineFinalize");
+const FinalizeSessionError = BADRDsCombineFinalize.BadrSessionError;
+
+function makeFinalizer(conn) {
+  return new BADRDsCombineFinalize(null, null, conn);
+}
+
+test("finalize guard: step error while F5 refused the AJAX call → recovery + BadrSessionError", async () => {
+  const conn = makeConn({ f5Since: () => true });
+  const fin = makeFinalizer(conn);
+  await assert.rejects(
+    fin._guardStep("finalize_pdf", async () => {
+      throw new Error("locator.click: Timeout 30000ms exceeded");
+    }),
+    (e) =>
+      e instanceof FinalizeSessionError &&
+      /^F5 abort pendant: finalize_pdf$/.test(e.message),
+  );
+  assert.deepEqual(conn.calls, [["recover", "finalize_pdf (pendant)"]]);
+});
+
+test("finalize guard: step succeeds but F5 answered its AJAX call → abort, never continue", async () => {
+  let hit = false;
+  const conn = makeConn({ f5Since: () => hit });
+  const fin = makeFinalizer(conn);
+  await assert.rejects(
+    fin._guardStep("scelles_ds_mead", async () => {
+      hit = true;
+      return "ok";
+    }),
+    (e) =>
+      e instanceof FinalizeSessionError &&
+      /^F5 abort après: scelles_ds_mead$/.test(e.message),
+  );
+  assert.deepEqual(conn.calls, [["recover", "scelles_ds_mead (après)"]]);
+});
+
+test("finalize guard: hard-stop F5 error records the cooldown and propagates", async () => {
+  const conn = makeConn();
+  const fin = makeFinalizer(conn);
+  const fuse = new f5.BadrF5Error("fuse tripped", { kind: "fuse", supportId: "SID-1" });
+  await assert.rejects(
+    fin._guardStep("print_dum", async () => {
+      throw fuse;
+    }),
+    (e) => e === fuse,
+  );
+  assert.deepEqual(conn.calls, [["stop", "fuse"]]);
+});
+
+test("finalize guard: F5 abort during recovery rethrows a hard-stop error", async () => {
+  const conn = makeConn({ f5Since: () => true });
+  conn.recoverAfterF5 = async () => {
+    throw new f5.BadrF5Error("max retries", { kind: "session" });
+  };
+  const fin = makeFinalizer(conn);
+  await assert.rejects(
+    fin._guardStep("finalize_pdf", async () => {
+      throw new f5.BadrF5Error("refused", { kind: "rejected" });
+    }),
+    (e) => f5.isF5Error(e) && e.kind === "session",
+  );
+});
+
+test("finalize guard: normal step returns its result and clears _stepStart", async () => {
+  const conn = makeConn();
+  const fin = makeFinalizer(conn);
+  let during = null;
+  const res = await fin._guardStep("finalize_pdf", async () => {
+    during = fin._stepStart;
+    return 42;
+  });
+  assert.equal(res, 42);
+  assert.equal(typeof during, "number");
+  assert.equal(fin._stepStart, undefined);
+  assert.deepEqual(conn.calls, []);
+});
+
+test("finalize guard: _waitEventOrF5 returns the event when no F5 refusal", async () => {
+  const conn = makeConn();
+  const fin = makeFinalizer(conn);
+  const PopupPage = class Page {
+    async waitForEvent() {
+      return "DL";
+    }
+  };
+  const popup = new PopupPage();
+  assert.equal(await fin._waitEventOrF5(popup, "download", 1000, Date.now()), "DL");
+});
+
+test("finalize guard: _waitEventOrF5 aborts at once when F5 refused the request", async () => {
+  const conn = makeConn({ f5Since: () => true });
+  const fin = makeFinalizer(conn);
+  const PopupPage = class Page {
+    waitForEvent() {
+      return new Promise(() => {}); // download never comes
+    }
+  };
+  const popup = new PopupPage();
+  const t0 = Date.now();
+  await assert.rejects(
+    fin._waitEventOrF5(popup, "download", 60000, Date.now()),
+    (e) => e instanceof FinalizeSessionError && /F5 abort pendant/.test(e.message),
+  );
+  assert.ok(Date.now() - t0 < 3000, "aborted quickly instead of waiting 60 s");
+});
+
+test("finalize _registerPopup: wraps the page, attaches dialog + F5 watcher (idempotent)", () => {
+  const PopupPage = class Page {
+    constructor() {
+      this.dialogHandlers = 0;
+    }
+    on(ev) {
+      if (ev === "dialog") this.dialogHandlers++;
+    }
+  };
+  const page = new PopupPage();
+  const watched = [];
+  const conn = { watchF5Responses: (p) => watched.push(p) };
+  const fin = makeFinalizer(conn);
+  try {
+    pacing.attachHuman({ perform: async () => null });
+    const paced = fin._registerPopup(page);
+    assert.notEqual(paced, page);
+    assert.equal(pacing.unwrap(paced), page);
+    assert.equal(paced, pacing.wrap(page)); // same proxy instance
+    assert.equal(fin._registerPopup(paced), paced); // proxy in → same proxy out
+    assert.deepEqual(watched, [page, page]); // watcher always gets the RAW page
+    assert.equal(page.dialogHandlers, 1); // acceptBadrDialogs is idempotent
+  } finally {
+    pacing.attachHuman(null);
+  }
+});
+
+test("finalize _noteProgress calls BADRConnection.noteProgress (resets the F5 fuse)", async () => {
+  let n = 0;
+  const fin = makeFinalizer({
+    noteProgress: async () => {
+      n++;
+    },
+  });
+  await fin._noteProgress();
+  assert.equal(n, 1);
+  await makeFinalizer(null)._noteProgress(); // no connection → no-op
+});
+
+test("pacing proxy: a popup returned by waitForEvent is the same paced proxy as wrap(popup)", async () => {
+  const { p } = make();
+  p.attachHuman({
+    perform: async (req) => ({ handled: true, value: `${req.cls}:${req.method}` }),
+  });
+  const PageClass = class Page {
+    constructor() {
+      this.calls = [];
+      this.popup = null;
+    }
+    async waitForEvent() {
+      return this.popup;
+    }
+    locator(sel) {
+      return new Locator(sel, this.calls);
+    }
+  };
+  const main = new PageClass();
+  const pop = new PageClass();
+  main.popup = pop;
+  const pacedMain = p.wrap(main);
+  const got = await pacedMain.waitForEvent("popup", { timeout: 20000 });
+  assert.notEqual(got, pop);
+  assert.equal(got, p.wrap(pop));
+  assert.equal(await got.locator("#ok").click(), "Locator:click");
+  assert.deepEqual(pop.calls, []); // human layer handled it — native click not called
+});
+
+test("BADRConnection.watchF5Responses: same page watched once (popup registration is idempotent)", () => {
+  const BADRConnection = require("../src/badr/badrConnection");
+  const conn = new BADRConnection();
+  let handlers = 0;
+  const page = {
+    on(ev) {
+      if (ev === "response") handlers++;
+    },
+  };
+  conn.watchF5Responses(page);
+  conn.watchF5Responses(page);
+  assert.equal(handlers, 1);
+});

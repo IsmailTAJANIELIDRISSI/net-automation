@@ -1764,6 +1764,32 @@ async function finalizeAcceptedOnBadrImpl(acheminement, badrRef) {
     sendLog("info", "Process", `Workflow fully complete for "${id}"!`);
     return { success: true, declarationRef: badrRef };
   } catch (err) {
+    // F5 hard stop (fuse / sticky exhausted / reconnect budget spent / IP
+    // block / refused login): the connection already persisted the cooldown —
+    // stop here with a clear message instead of retrying on the blocked session.
+    if (
+      isF5Error(err) &&
+      ["fuse", "sticky", "session", "ipblock", "login"].includes(err.kind)
+    ) {
+      await writeBlockState({
+        reason: err.message,
+        cooldownMin: config.f5?.blockCooldownMin ?? 30,
+      }).catch(() => {});
+      sendLog(
+        "error",
+        "BADR",
+        `⛔ F5 STOP — ${err.message} — BADR en refroidissement, ne pas relancer avant expiration.`,
+      );
+      updateAutomationState(folderPath, {
+        phase: "portnet_accepted",
+        badrRef,
+        badrFinalizeError: err.message,
+        error: err.message,
+      });
+      sendProgress(id, "error", { error: err.message });
+      sendLog("error", "Automation", `Failed for "${id}": ${err.message}`);
+      return { success: false, f5Stopped: true, error: err.message };
+    }
     updateAutomationState(folderPath, {
       phase: "portnet_accepted",
       badrRef,
@@ -1827,6 +1853,14 @@ async function monitorPendingPortnetRequests(
       if (res?.success) {
         finalizeRetry.delete(fp);
         done++;
+      } else if (res?.f5Stopped) {
+        // F5 hard stop — never retry automatically on a penalised session.
+        finalizeRetry.delete(fp);
+        sendLog(
+          "warn",
+          "BADR",
+          `Finalisation BADR arrêtée (F5) pour "${entry.ach.id}" — pas de nouvelle tentative automatique.`,
+        );
       } else if (entry.attempts + 1 >= FINALIZE_MAX_ATTEMPTS) {
         finalizeRetry.delete(fp);
         sendLog(
@@ -4358,6 +4392,14 @@ async function declareScellesPartielFlowImpl(folderPath, signedSerie) {
       updateAutomationState(folderPath, { signedPdfPath });
       sendLog("info", "BADR", `[${id}] ✓ DUM signé récupéré: ${signedPdfPath}`);
     } catch (printErr) {
+      // Hard-stop F5 errors (fuse / sticky / session / ipblock / login) must
+      // abort the run — never swallow them as "email without attachment".
+      if (
+        isF5Error(printErr) &&
+        ["fuse", "sticky", "session", "ipblock", "login"].includes(printErr.kind)
+      ) {
+        throw printErr;
+      }
       sendLog(
         "warn",
         "BADR",
@@ -4382,6 +4424,29 @@ async function declareScellesPartielFlowImpl(folderPath, signedSerie) {
     sendProgress(id, "done");
     return { ok: true };
   } catch (err) {
+    // F5 hard stop → cooldown persisted, clear message, no automatic retry.
+    if (
+      isF5Error(err) &&
+      ["fuse", "sticky", "session", "ipblock", "login"].includes(err.kind)
+    ) {
+      await writeBlockState({
+        reason: err.message,
+        cooldownMin: config.f5?.blockCooldownMin ?? 30,
+      }).catch(() => {});
+      sendLog(
+        "error",
+        "BADR",
+        `⛔ F5 STOP — ${err.message} — BADR en refroidissement, ne pas relancer avant expiration.`,
+      );
+      updateAutomationState(folderPath, { error: err.message });
+      sendLog(
+        "error",
+        "BADR",
+        `[${id}] Erreur déclaration scellés: ${err.message}`,
+      );
+      const res = failWaiting(err.message);
+      return { ...res, f5Stopped: true };
+    }
     updateAutomationState(folderPath, { error: err.message });
     sendLog(
       "error",

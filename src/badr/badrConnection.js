@@ -72,6 +72,9 @@ class BADRConnection {
     // Sticky « Request Rejected » recoveries done this run (clear cookies + ONE
     // reload each). Capped: a second rejection after the cookie clear = stop.
     this.stickyRejections = 0;
+    // Pages whose « response » stream already feeds the F5 watcher (idempotent
+    // watchF5Responses: popups opened by the finalize flows register here too).
+    this._f5WatchedPages = new WeakSet();
   }
 
   // ── F5 (BIG-IP ASM) state ─────────────────────────────────────────────────
@@ -318,6 +321,10 @@ class BADRConnection {
    * refresh (back to Accueil) and retry.
    */
   watchF5Responses(page) {
+    if (!page) return;
+    if (!this._f5WatchedPages) this._f5WatchedPages = new WeakSet();
+    if (this._f5WatchedPages.has(page)) return; // already watching this page
+    this._f5WatchedPages.add(page);
     page.on("response", async (res) => {
       try {
         const req = res.request();
