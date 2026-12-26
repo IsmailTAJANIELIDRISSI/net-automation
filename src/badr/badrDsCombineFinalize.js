@@ -95,6 +95,12 @@ class BADRDsCombineFinalize {
   _registerPopup(popup) {
     if (!popup) return popup;
     const raw = pacing.unwrap(popup);
+    // Shared BADRConnection helper (same path as the BADRLotLookup popups):
+    // pacing proxy + dialog acceptor + F5 response watcher on the RAW page.
+    // The fallback below keeps the same contract for partial connection mocks.
+    if (this.badrConn && typeof this.badrConn.registerPopup === "function") {
+      return this.badrConn.registerPopup(raw);
+    }
     const paced = pacing.wrap(raw);
     if (this.badrConn && typeof this.badrConn.watchF5Responses === "function") {
       try {
@@ -134,6 +140,74 @@ class BADRDsCombineFinalize {
       }
     }
     return evt;
+  }
+
+  /**
+   * Waits until no BADR « Traitement en cours… » PrimeFaces overlay
+   * (.ui-blockui-content) is visible in `ctx` and its frames — the real
+   * "AJAX done" signal after a Valider click, instead of a fixed sleep
+   * (HUMAN_BEHAVIOUR_SPEC §17.8). Never throws on timeout (logs and lets the
+   * caller's DOM wait decide); throws BadrSessionError at once when F5 refused
+   * the AJAX call (the overlay never clears → _guardStep recovers to Accueil).
+   */
+  async _waitBadrIdle(ctx, label, maxMs = 30000) {
+    if (!ctx) return;
+    const busy = async () => {
+      let n = 0;
+      const scopes = [
+        ctx,
+        ...(typeof ctx.frames === "function" ? ctx.frames() : []),
+      ];
+      for (const s of scopes) {
+        n += await s
+          .locator(".ui-blockui-content:visible")
+          .count()
+          .catch(() => 0);
+      }
+      return n;
+    };
+    const since = Date.now() - 2000;
+    const deadline = Date.now() + maxMs;
+    let logged = false;
+    while (Date.now() < deadline) {
+      if (this.badrConn?.f5FuseTripped?.()) this.badrConn.throwIfFuse?.();
+      if (this.badrConn?.f5Since?.(since)) {
+        throw new BadrSessionError(`F5 abort pendant: ${label}`);
+      }
+      if ((await busy()) === 0) {
+        // Stay idle a moment: chained AJAX calls show the spinner again.
+        await ctx.waitForTimeout(250); // jittered by the pacing proxy
+        if ((await busy()) === 0) return;
+      }
+      if (!logged) {
+        log.info(`BADR occupé (${label}) — attente de la fin du traitement…`);
+        logged = true;
+      }
+      await ctx.waitForTimeout(400);
+    }
+    log.warn(
+      `BADR toujours occupé après ${Math.round(maxMs / 1000)} s (${label}) — on continue`,
+    );
+  }
+
+  /**
+   * Back to a usable Accueil after a stuck DEDOUANEMENT menu (spec §17.5/§17.10):
+   * the app's own Accueil button via BADRConnection (never goto hab_index, never
+   * a reload loop); without a connection, ONE plain reload — never networkidle
+   * (it never settles on PrimeFaces AJAX pages).
+   */
+  async _recoverAccueil(page) {
+    if (this.badrConn && typeof this.badrConn.navigateToAccueil === "function") {
+      await this.badrConn.navigateToAccueil();
+      return;
+    }
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page
+      .locator(".ui-panelmenu-header")
+      .first()
+      .waitFor({ state: "visible", timeout: 20000 })
+      .catch(() => {});
+    await this._waitBadrIdle(page, "rechargement Accueil");
   }
 
   /**
@@ -394,7 +468,7 @@ class BADRDsCombineFinalize {
       state: "visible",
       timeout: 15000,
     });
-    await popup.waitForTimeout(2000); // let animations settle
+    await this._waitBadrIdle(popup, "recherche déclaration");
 
     log.info("Searching for MED AFRICA LOGISTICS row...");
 
@@ -439,7 +513,7 @@ class BADRDsCombineFinalize {
 
     detailPopup.setDefaultTimeout(config.timeout); // see popup.setDefaultTimeout above
     await detailPopup.waitForLoadState("domcontentloaded");
-    await detailPopup.waitForTimeout(2000);
+    await this._waitBadrIdle(detailPopup, "détail déclaration");
     log.info("Opened Declaration détail popup.");
 
     // Expand Consultations with retry logic for render issues
@@ -623,12 +697,7 @@ class BADRDsCombineFinalize {
           `DEDOUANEMENT menu stuck (attempt ${menuAttempt}/${MAX_MENU_RETRIES}): ${menuErr.message}. Refreshing BADR Accueil and retrying...`,
         );
         await backoff(page, menuAttempt, "Menu DEDOUANEMENT");
-        if (this.badrConn) {
-          await this.badrConn.navigateToAccueil();
-        } else {
-          await page.reload({ waitUntil: "networkidle" });
-          await page.waitForTimeout(2000);
-        }
+        await this._recoverAccueil(page);
       }
     }
 
@@ -704,12 +773,7 @@ class BADRDsCombineFinalize {
           `DEDOUANEMENT menu stuck (attempt ${menuAttempt}/${MAX_MENU_RETRIES}): ${menuErr.message}. Refreshing BADR Accueil and retrying…`,
         );
         await backoff(page, menuAttempt, "Menu DEDOUANEMENT");
-        if (this.badrConn) {
-          await this.badrConn.navigateToAccueil();
-        } else {
-          await page.reload({ waitUntil: "networkidle" });
-          await page.waitForTimeout(2000);
-        }
+        await this._recoverAccueil(page);
       }
     }
 
@@ -832,14 +896,16 @@ class BADRDsCombineFinalize {
 
     // Valider → BADR opens the registered declaration in the popup.
     await popup.locator("button#rootForm\\:btnConfirmer").click();
-    await popup.waitForTimeout(2000);
+    await this._waitBadrIdle(popup, "déclaration enregistrée");
 
     // Find IMPRIMER (may render inside an iframe of the popup).
     const findImprimer = async (timeout = 30000) => {
       const since = this._stepStart || Date.now();
       const deadline = Date.now() + timeout;
       while (Date.now() < deadline) {
-        // F5 refused the Valider AJAX call → abort now (flow guard recovers).
+        // Fuse tripped or F5 refused the Valider AJAX call → abort now (flow
+        // guard recovers).
+        if (this.badrConn?.f5FuseTripped?.()) this.badrConn.throwIfFuse?.();
         if (this.badrConn?.f5Since?.(since)) {
           throw new BadrSessionError("F5 abort pendant: print_dum_imprimer");
         }
@@ -901,7 +967,9 @@ class BADRDsCombineFinalize {
       const since = this._stepStart || Date.now();
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
-        // F5 refused the AJAX call that should render the form → abort now.
+        // Fuse tripped or F5 refused the AJAX call that should render the form
+        // → abort now (never wait on a refused PrimeFaces callback).
+        if (this.badrConn?.f5FuseTripped?.()) this.badrConn.throwIfFuse?.();
         if (this.badrConn?.f5Since?.(since)) {
           throw new BadrSessionError("F5 abort pendant: scelles_form_wait");
         }
@@ -970,7 +1038,7 @@ class BADRDsCombineFinalize {
       [formCtx, page, ...page.frames()],
       ["input#eciMain\\:scelle1", "input[id$=':scelle1']"],
     );
-    await page.waitForTimeout(1000);
+    await this._waitBadrIdle(page, "formulaire scellés");
 
     log.info("Scellés input form ready. Filling numeric data...");
 

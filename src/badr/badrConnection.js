@@ -412,6 +412,28 @@ class BADRConnection {
     });
   }
 
+  /**
+   * Make a popup page a first-class BADR page, exactly like the main one:
+   * pacing proxy (think pauses, rate cap, action journal, CDP human input),
+   * dialog acceptor (Playwright auto-DISMISSES confirm() on a page with no
+   * listener — and that is per page) and the F5 response watcher (a refusal in
+   * a popup then feeds f5Since()/the fuse like one on the main page).
+   * Idempotent: wrap() returns the same proxy and the watcher / dialog acceptor
+   * keep per-page guards. Returns the paced proxy.
+   */
+  registerPopup(popup) {
+    if (!popup) return popup;
+    const raw = pacing.unwrap(popup);
+    const paced = pacing.wrap(raw);
+    try {
+      this.watchF5Responses(raw);
+    } catch {
+      /* watcher registration is best effort */
+    }
+    acceptBadrDialogs(raw);
+    return paced;
+  }
+
   /** True when F5 refused an XHR/document response at/after `sinceMs`. */
   f5RejectedSince(sinceMs) {
     return this.lastF5XhrAt >= sinceMs;

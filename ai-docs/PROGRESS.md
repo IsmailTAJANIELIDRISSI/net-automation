@@ -5,6 +5,47 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-26 — BADR finalize + lot lookup: the rest of the humanisation missed by e3cc64c (idle waits, Accueil recovery, popups, F5 guard)
+
+**Problem (user check on commit e3cc64c):** `e3cc64c` (16 files, 5040 insertions) did NOT touch `src/badr/badrDsCombineFinalize.js` nor `src/badr/badrLotLookup.js`; `db972bd` ("scelles f5") only added the popup pacing wrap + F5 guards to the finalize flow. Still missing after `db972bd`:
+- `badrDsCombineFinalize.js`: two `page.reload({ waitUntil: "networkidle" })` fallbacks (spec §13 anti-pattern — networkidle never settles on PrimeFaces AJAX pages); no AJAX-idle wait (fixed `waitForTimeout(2000)` after each Valider instead of the real "traitement en cours" overlay signal).
+- `badrLotLookup.js`: zero humanisation — popup opened with `page.click("#_437")` + `context().waitForEvent("page")` without F5 abort, never registered (no dialog acceptor, no F5 watcher), `newPage.waitForLoadState("networkidle")`, `newPage.reload()` fallback blind to F5, autocomplete `.first()` on hidden panel items (same 26/12 bug), no F5 step guard at all.
+
+**Decision / fixes:**
+- `badrConnection.js`: new `registerPopup(popup)` — one place that makes a popup a first-class BADR page: `pacing.wrap(raw)` + `acceptBadrDialogs(raw)` + `watchF5Responses(raw)` (idempotent; returns the paced proxy).
+- `badrDsCombineFinalize.js`:
+  - `_waitBadrIdle(ctx, label)` (same contract as `badrDumNormalPartiel._waitBadrIdle`): polls `.ui-blockui-content:visible` in the page + its frames, settle 250 ms, aborts at once on `f5FuseTripped()` / `f5Since()`; replaces the four fixed 2000/1000 ms "animations settle" sleeps after Valider (popup recherche, détail popup, popup enregistrement, formulaire scellés).
+  - `_recoverAccueil(page)`: `badrConn.navigateToAccueil()` when connected; without a connection ONE `reload({ waitUntil: "domcontentloaded" })` + shell menu wait — no `networkidle`, no reload loop (used by both "menu DEDOUANEMENT stuck" retry loops).
+  - `_registerPopup` delegates to `badrConn.registerPopup(raw)` (fallback kept for partial mocks).
+  - `resolveVisibleLocator` + `findImprimer` poll loops: `f5FuseTripped() → throwIfFuse()` before the `f5Since()` check.
+- `badrLotLookup.js`:
+  - constructor `(page, badrConn = null)`; `_registerPopup` (via `conn.registerPopup`), `_waitEventOrF5`, `_pollOrF5` (F5-aware DOM poll), `_guardStep` (same contract as finalize: hard-stop → `noteF5Stop` + rethrow; F5 refusal during/after → ONE `recoverAfterF5` + `BadrSessionError`), exported `BadrSessionError`.
+  - `openLotPopup` → guarded step; popup opening via `_waitEventOrF5(page.context(), "page", …)` + `locator("#_437").click()`; popup registered (paced, dialogs accepted, F5 watched) + `setDefaultTimeout(config.timeout)`; form ready = lot-reference input visible, polled with `pageState()` (a rejected/challenge popup is reloaded ONCE = challenge recovery, twice → `BadrSessionError`) — `networkidle` gone.
+  - `searchLot` → guarded step; Valider via locator click + F5-aware poll of `resultPanel` count/error (was `waitForFunction` 30 s blind to F5).
+  - Bureau + opérateur autocompletes: `.filter({ visible: true }).first()` with `_pollOrF5(…, 15000)` (hidden panel items ignored, F5 abort).
+- `electron/main.js` + `electron/main of new pc.js`: `new BADRLotLookup(badrConn.page, badrConn)` (2 sites each).
+- Tests: `test/badrHuman.test.js` +16 (idle wait clear/F5/fuse, `_recoverAccueil`, anti-pattern audit, `registerPopup`, lotLookup guard ×5, `_waitEventOrF5`, `_registerPopup`, `_pollOrF5` ×2); `npm test` 140/140.
+
+**Files changed:** `src/badr/badrDsCombineFinalize.js`, `src/badr/badrLotLookup.js`, `src/badr/badrConnection.js`, `electron/main.js`, `electron/main of new pc.js`, `test/badrHuman.test.js`
+
+## 2026-12-26 — BADR finalize flow (badrDsCombineFinalize.js): popups humanised + F5 guard + progress resets
+
+**Problem (check after commit e3cc64c):** `e3cc64c` (16 files) humanised every BADR flow except `src/badr/badrDsCombineFinalize.js`. `badrConn.page` is the pacing proxy, so the token clicks/fills of the finalize flow were paced/human-first — but the popups it opens (`waitForEvent("popup")`) had no dialog acceptor, no F5 response watcher, no F5 flow guard, the flow never called `noteProgress()` (fuse never reset) and mid-flow F5 refusals waited out long timeouts / retried on the stuck DOM.
+
+**Decision / fixes:**
+- `badrDsCombineFinalize.js`:
+  - `_registerPopup(popup)`: popup/detail pages go through `pacing.wrap()` (think pauses, rate cap, CSV journal, CDP human input) + `acceptBadrDialogs` + `badrConn.watchF5Responses(raw)`.
+  - `_guardStep(label, stepFn)` (same contract as `badrDumNormalPartiel._guardStep`): hard-stop F5 error → `noteF5Stop` + rethrow; F5 refusal during/after a step → ONE `recoverAfterF5` + `BadrSessionError`; plain errors unchanged.
+  - Every public flow is guarded once (`downloadAutorisationEntree` → `finalize_pdf`, `declarerScelles` → `scelles_ds_mead`, `declarerScellesPartiel` → `scelles_partiel`, `printRegisteredDumByRef` → `print_dum`).
+  - `_waitEventOrF5()`: waitForEvent popup/download polling `conn.f5Since(stepStart)` every 500 ms → abort at once instead of waiting 60–90 s.
+  - Inner poll loops (`resolveVisibleLocator`, `addScelle`, `findImprimer`, menu retry loops) stop on `f5Since(stepStart)`; `noteProgress()` after each printed DS PDF, declared scellés and signed DUM.
+  - `BadrSessionError` exported (`module.exports.BadrSessionError`).
+- `badrConnection.js`: `watchF5Responses(page)` idempotent via `_f5WatchedPages` WeakSet (popups register there too).
+- `electron/main.js`: F5 hard stops in `finalizeAcceptedOnBadrImpl` + `declareScellesPartielFlowImpl` persist the cooldown and return `f5Stopped: true`; `retryFailedFinalizations` never auto-retries an F5 stop; the `printErr` catch rethrows hard-stop F5 errors.
+- Tests: `test/badrHuman.test.js` +11 (guard recovery/post-check/hard-stop, `_waitEventOrF5`, `_registerPopup`, `_noteProgress`, popup pacing proxy, `watchF5Responses` idempotence); `npm test` 124/124.
+
+**Files changed:** `src/badr/badrDsCombineFinalize.js`, `src/badr/badrConnection.js`, `electron/main.js`, `test/badrHuman.test.js`
+
 ## 2026-12-26 — BADR run log 26/12: F5 mid-documents → broken resume, Type DS fast-fail, hidden autocomplete items
 
 **Problem (logs/automation-2026-12-26.log, LTA 5EME 13504817-13504818):**

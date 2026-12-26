@@ -1018,7 +1018,7 @@ async function prepareLotAndWeightCheck(acheminement) {
     if (!sequenceNumber || sequenceNumber.trim() === "") {
       sendLog("info", "BADR", "No sequence number – looking up in BADR…");
       const priorState = getAutomationState(folderPath);
-      const lotLookup = new BADRLotLookup(badrConn.page);
+      const lotLookup = new BADRLotLookup(badrConn.page, badrConn);
       await lotLookup.openLotPopup();
       // Only email "Pas encore manifest" the first time — not on every retry.
       lotInfo = await lotLookup.searchLot(resolvedRef, {
@@ -2441,7 +2441,7 @@ async function runPartielDumFlow(acheminement) {
     // ── Lot lookup
     const resolvedRef = acheminement.refNumber || acheminement.id;
     const priorState = getAutomationState(folderPath);
-    const lotLookup = new BADRLotLookup(badrConn.page);
+    const lotLookup = new BADRLotLookup(badrConn.page, badrConn);
     await lotLookup.openLotPopup();
     const lotResult = await lotLookup.searchLot(resolvedRef, {
       emailOnEmpty: !priorState?.manifestNotified,

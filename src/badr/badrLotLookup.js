@@ -21,8 +21,26 @@
 const nodemailer = require("nodemailer");
 const config = require("../config/config");
 const { createLogger } = require("../utils/logger");
+const pacing = require("./badrPacing");
+const { acceptBadrDialogs } = require("./tabNav");
+const { isF5Error, pageState } = require("./badrF5");
 
 const log = createLogger("BADRLotLookup");
+
+// ── BADR session-error sentinel (same contract as badrDsCombineFinalize) ─────
+// Thrown when F5 refused/challenged a request of a lookup step after the
+// Accueil recovery ran — the caller retries from Accueil on a fresh state.
+class BadrSessionError extends Error {
+  constructor(msg) {
+    super(msg);
+    this.name = "BadrSessionError";
+  }
+}
+
+/** Hard-stop F5 kinds: the whole run must stop (cooldown persisted). */
+const HARD_STOP_F5_KINDS = ["fuse", "sticky", "session", "ipblock", "login"];
+const isHardStopF5 = (err) =>
+  isF5Error(err) && HARD_STOP_F5_KINDS.includes(err.kind);
 
 const FORM = "j_id_1h"; // stable form id on the popup page
 
@@ -106,10 +124,144 @@ class BADRLotLookup {
 
   /**
    * @param {import('playwright').Page} page – The BADR main page (already logged in)
+   * @param {object} [badrConn] – BADRConnection (pacing/F5 watcher, recovery, popups)
    */
-  constructor(page) {
+  constructor(page, badrConn = null) {
     this.page = page;
+    this.badrConn = badrConn;
     this.popupPage = null;
+    this._stepStart = undefined;
+  }
+
+  // ── Flow-level protections (same rules as badrDsCombineFinalize) ───────────
+
+  /** Popup pages are fresh Pages: pace + humanise them like the main page. */
+  _registerPopup(popup) {
+    if (!popup) return popup;
+    const raw = pacing.unwrap(popup);
+    if (this.badrConn && typeof this.badrConn.registerPopup === "function") {
+      return this.badrConn.registerPopup(raw);
+    }
+    const paced = pacing.wrap(raw);
+    if (this.badrConn && typeof this.badrConn.watchF5Responses === "function") {
+      try {
+        this.badrConn.watchF5Responses(raw);
+      } catch {
+        /* watcher registration is best effort */
+      }
+    }
+    acceptBadrDialogs(raw);
+    return paced;
+  }
+
+  /**
+   * Wait for a popup event, but stop at once when F5 refused the request that
+   * was supposed to produce it (spec R14/R15: never wait out the stuck DOM on
+   * a refused AJAX call). Throws BadrSessionError → _guardStep recovers.
+   */
+  async _waitEventOrF5(emitter, event, timeoutMs, sinceMs) {
+    const evt = emitter.waitForEvent(event, { timeout: timeoutMs });
+    const conn = this.badrConn;
+    if (!conn || typeof conn.f5Since !== "function") return evt;
+    let settled = false;
+    evt.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    const deadline = Date.now() + timeoutMs;
+    while (!settled && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 500));
+      if (conn.f5Since(sinceMs)) {
+        throw new BadrSessionError(`F5 abort pendant: attente ${event}`);
+      }
+    }
+    return evt;
+  }
+
+  /**
+   * Polls a DOM condition with the F5 checks: returns true as soon as
+   * `check()` is true, false at timeout; aborts at once on an F5 refusal of
+   * the step's requests (never wait out a refused PrimeFaces callback).
+   */
+  async _pollOrF5(check, label, timeoutMs = 30000) {
+    const since = this._stepStart || Date.now();
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (this.badrConn?.f5FuseTripped?.()) this.badrConn.throwIfFuse?.();
+      if (this.badrConn?.f5Since?.(since)) {
+        throw new BadrSessionError(`F5 abort pendant: ${label}`);
+      }
+      try {
+        if (await check()) return true;
+      } catch (e) {
+        if (e instanceof BadrSessionError) throw e;
+        /* not there yet */
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    return false;
+  }
+
+  /**
+   * Wraps a lookup step with the F5 rules (HUMAN_BEHAVIOUR_SPEC §11, R14/R15):
+   *  - hard-stop F5 error (fuse / sticky / session / ipblock / login) → persist
+   *    the cooldown via noteF5Stop then rethrow (the whole run stops);
+   *  - the step throws OR returns while F5 refused/challenged one of its
+   *    requests → ONE Accueil recovery (recoverAfterF5), then BadrSessionError;
+   *  - plain errors pass through unchanged.
+   */
+  async _guardStep(label, stepFn) {
+    const conn = this.badrConn || null;
+    const stepStart = Date.now();
+    const f5Hit = () =>
+      !!(conn && typeof conn.f5Since === "function" && conn.f5Since(stepStart));
+    const abortF5 = async (phase) => {
+      log.warn(
+        `F5 a refusé la requête ${phase} « ${label} » — abandon de l'étape (récupération Accueil, règles F5)…`,
+        {
+          supportId:
+            conn?.lastF5ChallengeInfo?.supportId ||
+            conn?.lastF5XhrInfo?.supportId ||
+            conn?.lastSupportId ||
+            "?",
+        },
+      );
+      if (conn && typeof conn.recoverAfterF5 === "function") {
+        try {
+          await conn.recoverAfterF5(`${label} (${phase})`);
+        } catch (recErr) {
+          if (isHardStopF5(recErr)) throw recErr;
+          log.warn("F5 recovery could not reach Accueil — aborting the step", {
+            error: String(recErr?.message || recErr).split("\n")[0],
+          });
+        }
+      }
+      throw new BadrSessionError(`F5 abort ${phase}: ${label}`);
+    };
+    let result;
+    const prevStepStart = this._stepStart;
+    this._stepStart = stepStart; // poll loops compare conn.f5Since(_stepStart)
+    try {
+      result = await stepFn();
+    } catch (err) {
+      if (isHardStopF5(err)) {
+        if (conn && typeof conn.noteF5Stop === "function") {
+          await conn.noteF5Stop(err).catch(() => {});
+        }
+        throw err;
+      }
+      if (isF5Error(err) || f5Hit()) await abortF5("pendant");
+      throw err;
+    } finally {
+      this._stepStart = prevStepStart;
+    }
+    // Post-step: an F5 refusal answered the AJAX call of this step → abort.
+    if (f5Hit()) await abortF5("après");
+    return result;
   }
 
   // ────────────────────────────────────────────────────────────────────────────
@@ -121,6 +273,10 @@ class BADRLotLookup {
    *           → Lot de dédouanement → popup
    */
   async openLotPopup() {
+    return this._guardStep("lot_popup", () => this._openLotPopupImpl());
+  }
+
+  async _openLotPopupImpl() {
     const page = this.page;
     log.info("Opening Lot de dédouanement popup…");
 
@@ -159,7 +315,7 @@ class BADRLotLookup {
 
     if (!lotVisible) {
       log.info("Services submenu not visible – clicking #_434 to expand…");
-      await page.click("#_434");
+      await page.locator("#_434").first().click();
       await page.waitForTimeout(500);
 
       const lotVisible2 = await page
@@ -168,44 +324,74 @@ class BADRLotLookup {
         .catch(() => false);
       if (!lotVisible2) {
         log.info("Recherche par reference still hidden – clicking #_435…");
-        await page.click("#_435");
+        await page.locator("#_435").first().click();
         await page.waitForTimeout(400);
       }
     }
 
     // 1c. Wait until #_437 is clickable then open popup
-    await page.waitForSelector("#_437", { state: "visible", timeout: 20000 });
+    const lotLink = page.locator("#_437").first();
+    await lotLink.waitFor({ state: "visible", timeout: 20000 });
     log.info('Clicking "Lot de dédouanement" – waiting for popup window…');
 
-    const [newPage] = await Promise.all([
-      page.context().waitForEvent("page", { timeout: 60000 }),
-      page.click("#_437"),
+    const openStart = this._stepStart || Date.now();
+    const [opened] = await Promise.all([
+      this._waitEventOrF5(page.context(), "page", 60000, openStart),
+      lotLink.click(),
     ]);
 
-    // Wait for HTML to be parsed, then for the network to settle (slow connections).
-    await newPage.waitForLoadState("domcontentloaded");
-    await newPage
-      .waitForLoadState("networkidle", { timeout: 30_000 })
-      .catch(() =>
-        log.warn(
-          "Popup networkidle timed-out – waiting for form input instead",
-        ),
-      );
+    // Popup pages are fresh Playwright Pages: pace + humanise them like the
+    // main page, accept their dialogs and watch F5 answers inside them too.
+    const newPage = this._registerPopup(opened);
+    newPage.setDefaultTimeout(config.timeout);
 
-    // Final guard: the lot-reference input must exist before we try to fill it.
-    await newPage
-      .waitForSelector(`#${FORM}\\:j_id_1p`, {
-        state: "visible",
-        timeout: 30_000,
-      })
-      .catch(async () => {
-        log.warn("Form input not visible after 30 s – reloading popup page…");
+    // Real completion signal: the lot-reference input of the search form —
+    // never waitForLoadState('networkidle') (never settles on PrimeFaces AJAX
+    // pages, spec §13). F5-aware: a refused/challenge popup document is
+    // reloaded ONCE (challenge recovery), twice refused → BadrSessionError.
+    await newPage.waitForLoadState("domcontentloaded").catch(() => {});
+    const formInput = newPage.locator(`#${FORM}\\:j_id_1p`).first();
+    let ready = false;
+    let reloaded = false;
+    for (let round = 0; round < 2 && !ready; round++) {
+      const deadline = Date.now() + 30000;
+      while (Date.now() < deadline) {
+        if (this.badrConn?.f5FuseTripped?.()) this.badrConn.throwIfFuse?.();
+        if (this._stepStart && this.badrConn?.f5Since?.(this._stepStart)) {
+          throw new BadrSessionError("F5 abort pendant: lot_popup_form");
+        }
+        if (await formInput.isVisible().catch(() => false)) {
+          ready = true;
+          break;
+        }
+        const st = await pageState(newPage).catch(() => null);
+        if (st && (st.state === "rejected" || st.state === "challenge")) {
+          if (reloaded) {
+            throw new BadrSessionError(
+              "F5: popup Lot toujours refusée après un rechargement",
+            );
+          }
+          reloaded = true;
+          log.warn(
+            `Popup Lot en état F5 « ${st.state} » – un seul rechargement…`,
+          );
+          await newPage
+            .reload({ waitUntil: "domcontentloaded" })
+            .catch(() => {});
+          break; // next round
+        }
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      if (!ready && round === 0 && !reloaded) {
+        // Not an F5 page, just slow: same single-reload fallback as before.
+        reloaded = true;
+        log.warn("Form input not visible after 30 s – reloading popup page once…");
         await newPage.reload({ waitUntil: "domcontentloaded" });
-        await newPage.waitForSelector(`#${FORM}\\:j_id_1p`, {
-          state: "visible",
-          timeout: 30_000,
-        });
-      });
+      }
+    }
+    if (!ready) {
+      throw new Error("Formulaire « Lot de dédouanement » non affiché (popup)");
+    }
 
     this.popupPage = newPage;
     log.info("Lot de dédouanement popup opened and form ready");
@@ -220,7 +406,13 @@ class BADRLotLookup {
    * Fill all required fields and submit.
    * @param {string} lotReference – MAWB number, e.g. "607-52839835"
    */
-  async searchLot(
+  async searchLot(lotReference, opts = {}) {
+    return this._guardStep("lot_search", () =>
+      this._searchLotImpl(lotReference, opts),
+    );
+  }
+
+  async _searchLotImpl(
     lotReference,
     { emailOnEmpty = true, subjectPrefix = null, partiel = false } = {},
   ) {
@@ -244,14 +436,21 @@ class BADRLotLookup {
     const bureauInput = p.locator(`#${FORM}\\:burCmbId_INPUT_input`);
     await bureauInput.click();
     await bureauInput.pressSequentially("301", { delay: 100 });
-    await p.waitForSelector(
-      `#${FORM}\\:burCmbId_INPUT_panel li.ui-autocomplete-item`,
-      { state: "visible", timeout: 15000 },
-    );
-    await p
+    // Visible suggestion ONLY — the panel keeps hidden items from earlier
+    // searches, and .first() alone clicked hidden ones (26/12 incident).
+    const bureauItem = p
       .locator(`#${FORM}\\:burCmbId_INPUT_panel li.ui-autocomplete-item`)
-      .first()
-      .click();
+      .filter({ visible: true })
+      .first();
+    const bureauShown = await this._pollOrF5(
+      () => bureauItem.isVisible(),
+      "lot_bureau_suggestions",
+      15000,
+    );
+    if (!bureauShown) {
+      throw new Error("Suggestions bureau non affichées (15 s)");
+    }
+    await bureauItem.click();
     await p.waitForTimeout(300);
     log.info('Bureau "301" selected');
 
@@ -318,24 +517,33 @@ class BADRLotLookup {
 
         // ── Submit ───────────────────────────────────────────────────────────
         log.info("Clicking Valider…");
-        await p.click(`#${FORM}\\:confirmButon`);
+        await p.locator(`#${FORM}\\:confirmButon`).first().click();
 
         // Wait for PrimeFaces partial update: the result count, or BADR's error
         // banner (e.g. E2800009 period too long), which never shows a count.
-        await p.waitForFunction(
-          () => {
-            const panel = document.getElementById("j_id_1h:resultPanel");
-            const err = [...document.querySelectorAll(".ui-messages-error")].find(
-              (e) => e.offsetParent !== null && e.textContent.trim(),
-            );
-            return (
-              (panel &&
-                panel.textContent.includes("Nombre d'enregistrements")) ||
-              !!err
-            );
-          },
-          { timeout: 30000 },
+        // Polled with the F5 check: a refused Valider AJAX call aborts at once
+        // instead of waiting out the 30 s stuck DOM (rules R14/R15).
+        const resultSeen = await this._pollOrF5(
+          () =>
+            p.evaluate(() => {
+              const panel = document.getElementById("j_id_1h:resultPanel");
+              const err = [
+                ...document.querySelectorAll(".ui-messages-error"),
+              ].find(
+                (e) => e.offsetParent !== null && e.textContent.trim(),
+              );
+              return (
+                (panel &&
+                  panel.textContent.includes("Nombre d'enregistrements")) ||
+                !!err
+              );
+            }),
+          "lot_search_result",
+          30000,
         );
+        if (!resultSeen) {
+          throw new Error("Résultat de la recherche Lot non affiché (30 s)");
+        }
         const badrError = await p
           .locator(".ui-messages-error:visible")
           .first()
@@ -432,14 +640,20 @@ class BADRLotLookup {
     await opInput.click();
     await opInput.fill(""); // clear any previously selected opérateur
     await opInput.pressSequentially(query, { delay: 80 });
-    await p.waitForSelector(
-      `#${FORM}\\:operateurCmbId_INPUT_panel li.ui-autocomplete-item`,
-      { state: "visible", timeout: 15000 },
-    );
-    await p
+    // Visible suggestion only (the panel keeps hidden items) + F5-aware wait.
+    const opItem = p
       .locator(`#${FORM}\\:operateurCmbId_INPUT_panel li.ui-autocomplete-item`)
-      .first()
-      .click();
+      .filter({ visible: true })
+      .first();
+    const opShown = await this._pollOrF5(
+      () => opItem.isVisible(),
+      "lot_operateur_suggestions",
+      15000,
+    );
+    if (!opShown) {
+      throw new Error("Suggestions opérateur non affichées (15 s)");
+    }
+    await opItem.click();
     await p.waitForTimeout(300);
     log.info(`Opérateur "${label}" selected`);
   }
@@ -651,3 +865,4 @@ class BADRLotLookup {
 }
 
 module.exports = BADRLotLookup;
+module.exports.BadrSessionError = BadrSessionError;

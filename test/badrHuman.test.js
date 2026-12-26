@@ -1091,3 +1091,295 @@ test("BADRConnection.watchF5Responses: same page watched once (popup registratio
   conn.watchF5Responses(page);
   assert.equal(handlers, 1);
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// badrDsCombineFinalize + badrLotLookup: idempotent idle wait, Accueil
+// recovery, popup registration, F5 step guard, anti-pattern audit
+// ─────────────────────────────────────────────────────────────────────────────
+
+function makeIdlePage(busySeq) {
+  let i = 0;
+  const calls = [];
+  return {
+    calls,
+    frames: () => [],
+    locator(sel) {
+      return {
+        count: async () => {
+          calls.push(`count ${sel}`);
+          return busySeq[Math.min(i++, busySeq.length - 1)];
+        },
+      };
+    },
+    waitForTimeout: async (ms) => {
+      calls.push(`wait ${ms}`);
+    },
+  };
+}
+
+test("finalize _waitBadrIdle: waits for the blockUI overlay to clear, then returns", async () => {
+  const conn = makeConn();
+  const fin = makeFinalizer(conn);
+  const page = makeIdlePage([1, 0, 0]);
+  await fin._waitBadrIdle(page, "recherche déclaration", 5000);
+  assert.equal(page.calls[0], "count .ui-blockui-content:visible");
+  assert.ok(page.calls.includes("wait 250"), "settle pause before returning");
+  assert.equal(page.calls.filter((c) => c.startsWith("count")).length, 3);
+});
+
+test("finalize _waitBadrIdle: F5 refusal during the step → BadrSessionError at once", async () => {
+  const fin = makeFinalizer(makeConn({ f5Since: () => true }));
+  const page = makeIdlePage([0]);
+  await assert.rejects(
+    fin._waitBadrIdle(page, "déclaration enregistrée", 5000),
+    (e) =>
+      e instanceof FinalizeSessionError &&
+      /^F5 abort pendant: déclaration enregistrée$/.test(e.message),
+  );
+  assert.equal(page.calls.length, 0, "no overlay poll after the F5 check");
+});
+
+test("finalize _waitBadrIdle: fuse tripped → hard-stop BadrF5Error (never polls)", async () => {
+  const conn = makeConn({
+    f5FuseTripped: () => true,
+    throwIfFuse: () => {
+      throw new f5.BadrF5Error("fuse tripped", { kind: "fuse" });
+    },
+  });
+  const fin = makeFinalizer(conn);
+  const page = makeIdlePage([0]);
+  await assert.rejects(
+    fin._waitBadrIdle(page, "x", 5000),
+    (e) => f5.isF5Error(e) && e.kind === "fuse",
+  );
+  assert.equal(page.calls.length, 0);
+});
+
+test("finalize _recoverAccueil: Accueil via BADRConnection; without it ONE reload, never networkidle", async () => {
+  const conn = makeConn();
+  const fin = makeFinalizer(conn);
+  const page = makeIdlePage([0, 0]);
+  await fin._recoverAccueil(page);
+  assert.deepEqual(conn.calls, [["accueil"]]);
+
+  const calls = [];
+  const fakePage = {
+    frames: () => [],
+    reload: async (opts) => calls.push(["reload", opts.waitUntil]),
+    locator(sel) {
+      return {
+        first: () => ({
+          waitFor: async (opts) => calls.push(["waitFor", sel, opts.state]),
+        }),
+        count: async () => 0,
+      };
+    },
+    waitForTimeout: async (ms) => calls.push(["wait", ms]),
+  };
+  await makeFinalizer(null)._recoverAccueil(fakePage);
+  assert.deepEqual(calls[0], ["reload", "domcontentloaded"]);
+  assert.ok(
+    calls.some((c) => c[0] === "waitFor" && c[1] === ".ui-panelmenu-header"),
+    "waits for the shell menu after the reload",
+  );
+  assert.ok(!JSON.stringify(calls).includes("networkidle"));
+});
+
+test("anti-pattern audit: BADR flow files never use networkidle / force click", () => {
+  const fsx = require("fs");
+  const pathx = require("path");
+  for (const f of [
+    "badrDsCombineFinalize.js",
+    "badrLotLookup.js",
+    "badrDumNormalPartiel.js",
+    "badrPreapurement.js",
+  ]) {
+    const src = fsx
+      .readFileSync(pathx.join(__dirname, "..", "src", "badr", f), "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "") // block comments
+      .replace(/^\s*\/\/.*$/gm, "") // whole-line comments
+      .replace(/[ \t]\/\/.*$/gm, ""); // trailing comments
+    assert.ok(!/networkidle/.test(src), `${f}: networkidle is forbidden`);
+    assert.ok(
+      !/(click|fill|check|press)\([^)]*force:\s*true/.test(src),
+      `${f}: force:true on an input action is forbidden`,
+    );
+    // isVisible({timeout}) never waits (Playwright ignores the timeout): the two
+    // files hardened on 26/12 must use waitFor/poll loops instead. (Pre-existing
+    // quick probes in the older flows keep their immediate-return semantics.)
+    if (f === "badrDsCombineFinalize.js" || f === "badrLotLookup.js") {
+      assert.ok(
+        !/isVisible\(\s*\{\s*timeout/.test(src),
+        `${f}: isVisible({timeout}) does not wait in Playwright`,
+      );
+    }
+  }
+});
+
+test("BADRConnection.registerPopup: paces the popup, attaches dialog acceptor + F5 watcher (idempotent)", () => {
+  const BADRConnection = require("../src/badr/badrConnection");
+  const conn = new BADRConnection();
+  const PopupPage = class Page {
+    constructor() {
+      this.dialogHandlers = 0;
+      this.respHandlers = 0;
+    }
+    on(ev) {
+      if (ev === "dialog") this.dialogHandlers++;
+      if (ev === "response") this.respHandlers++;
+    }
+  };
+  const pop = new PopupPage();
+  try {
+    pacing.attachHuman({ perform: async () => null });
+    const paced = conn.registerPopup(pop);
+    assert.notEqual(paced, pop);
+    assert.equal(pacing.unwrap(paced), pop);
+    assert.equal(paced, pacing.wrap(pop)); // same proxy instance
+    assert.equal(conn.registerPopup(paced), paced); // proxy in → same proxy out
+    assert.equal(pop.dialogHandlers, 1); // acceptBadrDialogs is idempotent
+    assert.equal(pop.respHandlers, 1); // watchF5Responses is idempotent
+    assert.equal(conn.registerPopup(null), null);
+  } finally {
+    pacing.attachHuman(null);
+  }
+});
+
+const BADRLotLookup = require("../src/badr/badrLotLookup");
+const LotSessionError = BADRLotLookup.BadrSessionError;
+
+function makeLot(conn) {
+  const lot = Object.create(BADRLotLookup.prototype);
+  lot.badrConn = conn;
+  lot._stepStart = undefined;
+  lot.page = { waitForTimeout: async () => {} };
+  lot.popupPage = null;
+  return lot;
+}
+
+test("lotLookup constructor: optional BADRConnection (F5 watcher / recovery / popups)", () => {
+  const page = { name: "page" };
+  const conn = { name: "conn" };
+  const lot = new BADRLotLookup(page, conn);
+  assert.equal(lot.page, page);
+  assert.equal(lot.badrConn, conn);
+  assert.equal(lot.popupPage, null);
+  assert.equal(new BADRLotLookup(page).badrConn, null);
+  assert.equal(typeof LotSessionError, "function");
+});
+
+test("lotLookup guard: step error while F5 refused the AJAX call → recovery + BadrSessionError", async () => {
+  const conn = makeConn({ f5Since: () => true });
+  const lot = makeLot(conn);
+  await assert.rejects(
+    lot._guardStep("lot_search", async () => {
+      throw new Error("locator.click: Timeout 30000ms exceeded");
+    }),
+    (e) =>
+      e instanceof LotSessionError &&
+      /^F5 abort pendant: lot_search$/.test(e.message),
+  );
+  assert.deepEqual(conn.calls, [["recover", "lot_search (pendant)"]]);
+  assert.equal(lot._stepStart, undefined);
+});
+
+test("lotLookup guard: step succeeds but F5 answered its AJAX call → abort, never continue", async () => {
+  let hit = false;
+  const conn = makeConn({ f5Since: () => hit });
+  const lot = makeLot(conn);
+  await assert.rejects(
+    lot._guardStep("lot_popup", async () => {
+      hit = true;
+      return "ok";
+    }),
+    (e) =>
+      e instanceof LotSessionError &&
+      /^F5 abort après: lot_popup$/.test(e.message),
+  );
+  assert.deepEqual(conn.calls, [["recover", "lot_popup (après)"]]);
+});
+
+test("lotLookup guard: hard-stop F5 error records the cooldown and propagates", async () => {
+  const conn = makeConn();
+  const lot = makeLot(conn);
+  const fuse = new f5.BadrF5Error("fuse tripped", { kind: "fuse", supportId: "SID-1" });
+  await assert.rejects(
+    lot._guardStep("lot_search", async () => {
+      throw fuse;
+    }),
+    (e) => e === fuse,
+  );
+  assert.deepEqual(conn.calls, [["stop", "fuse"]]);
+});
+
+test("lotLookup guard: normal step returns its result, sets then restores _stepStart", async () => {
+  const conn = makeConn();
+  const lot = makeLot(conn);
+  let during = null;
+  const res = await lot._guardStep("lot_search", async () => {
+    during = lot._stepStart;
+    return 7;
+  });
+  assert.equal(res, 7);
+  assert.equal(typeof during, "number");
+  assert.equal(lot._stepStart, undefined);
+  assert.deepEqual(conn.calls, []);
+});
+
+test("lotLookup guard: plain error (no F5) passes through without recovery", async () => {
+  const conn = makeConn();
+  const lot = makeLot(conn);
+  await assert.rejects(
+    lot._guardStep("lot_search", async () => {
+      throw new Error("BADR a refusé la recherche");
+    }),
+    /BADR a refusé la recherche/,
+  );
+  assert.deepEqual(conn.calls, []);
+});
+
+test("lotLookup _waitEventOrF5 aborts at once when F5 refused the popup request", async () => {
+  const conn = makeConn({ f5Since: () => true });
+  const lot = makeLot(conn);
+  const emitter = {
+    waitForEvent: () => new Promise(() => {}),
+  };
+  const t0 = Date.now();
+  await assert.rejects(
+    lot._waitEventOrF5(emitter, "page", 60000, Date.now()),
+    (e) => e instanceof LotSessionError && /F5 abort pendant: attente page/.test(e.message),
+  );
+  assert.ok(Date.now() - t0 < 3000, "aborted quickly instead of waiting 60 s");
+});
+
+test("lotLookup _registerPopup delegates to BADRConnection.registerPopup (paced popup)", () => {
+  const seen = [];
+  const conn = {
+    registerPopup: (p) => {
+      seen.push(p);
+      return "PACED";
+    },
+  };
+  const lot = makeLot(conn);
+  const raw = { on() {} };
+  assert.equal(lot._registerPopup(raw), "PACED");
+  assert.deepEqual(seen, [raw]);
+  assert.equal(lot._registerPopup(null), null);
+});
+
+test("lotLookup _pollOrF5: returns false at timeout when check stays false", async () => {
+  const lot = makeLot(null);
+  const ok = await lot._pollOrF5(async () => false, "lot_x", 50);
+  assert.equal(ok, false);
+});
+
+test("lotLookup _pollOrF5: F5 refusal of the step aborts instead of polling to timeout", async () => {
+  const lot = makeLot(makeConn({ f5Since: () => true }));
+  lot._stepStart = Date.now();
+  const t0 = Date.now();
+  await assert.rejects(
+    lot._pollOrF5(async () => false, "lot_search_result", 30000),
+    (e) => e instanceof LotSessionError && /F5 abort pendant: lot_search_result/.test(e.message),
+  );
+  assert.ok(Date.now() - t0 < 2000);
+});

@@ -53,7 +53,7 @@ async function main() {
 
     // ── Open Lot de dédouanement popup ────────────────────────────────────────
     log.info('=== PHASE 2: Lot de dédouanement lookup ===');
-    const lotLookup = new BADRLotLookup(badrConn.page);
+    const lotLookup = new BADRLotLookup(badrConn.page, badrConn);
     const popupPage = await lotLookup.openLotPopup();
 
     const lotInfo = await lotLookup.searchLot({
