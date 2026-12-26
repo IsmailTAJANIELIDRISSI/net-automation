@@ -1,0 +1,602 @@
+"use strict";
+// Human-like BADR layer (HUMAN_BEHAVIOUR_SPEC.md):
+//   • human-first paced calls (CDP HumanLayer, native Playwright fallback),
+//   • Python-compatible CSV action journal + F5 evidence dump,
+//   • human timing helpers (humanType / humanPause / humanThink),
+//   • F5 state machine basics (error types, challenge detection, block cooldown),
+//   • shared one-bot run lock, declaration tab navigator, stealth source,
+//   • F5-aware step guard of the DUM partiel flow.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "badr-human-"));
+process.env.LOGS_DIR = path.join(TMP, "logs");
+process.env.BADR_SHARED_DIR = path.join(TMP, "pacing");
+process.env.BADR_LOCK_DIR = path.join(TMP, "lock");
+
+const config = require("../src/config/config");
+const pacing = require("../src/badr/badrPacing");
+const { BADRPacing } = pacing;
+const { logAction, dumpF5Evidence } = require("../src/badr/actionLog");
+const human = require("../src/badr/human");
+const f5 = require("../src/badr/badrF5");
+const { lockFilePath, acquireRunLock } = require("../src/badr/runLock");
+const tabNav = require("../src/badr/tabNav");
+const stealth = require("../src/badr/badrStealth");
+const BADRDumNormalPartiel = require("../src/badr/badrDumNormalPartiel");
+const { BadrSessionError } = BADRDumNormalPartiel;
+
+/** Pacing on a virtual clock + its own shared dir; records every pause. */
+function make(over = {}) {
+  let t = 1_700_000_000_000;
+  const pauses = [];
+  const sharedDir = fs.mkdtempSync(path.join(TMP, "pace-"));
+  const p = new BADRPacing({
+    cfg: { ...config.badrPacing, sharedDir, ...over },
+    now: () => t,
+    sleep: async (ms) => {
+      t += ms;
+    },
+    logActions: false,
+    onEvent: (e) => e.type === "pause" && pauses.push(e),
+  });
+  return { p, pauses, advance: (ms) => (t += ms), now: () => t };
+}
+
+// Fake Playwright classes: the wrapper recognises them by class name.
+class Locator {
+  constructor(selector, calls) {
+    this._selector = selector;
+    this.calls = calls;
+  }
+  async click() {
+    this.calls.push(`click ${this._selector}`);
+  }
+  async fill(v) {
+    this.calls.push(`fill ${v}`);
+  }
+  async type(text) {
+    this.calls.push(`type ${text}`);
+  }
+  async textContent() {
+    this.calls.push("read");
+    return "x";
+  }
+  locator(sel) {
+    return new Locator(`${this._selector} ${sel}`, this.calls);
+  }
+}
+class Page {
+  constructor() {
+    this.calls = [];
+  }
+  locator(sel) {
+    return new Locator(sel, this.calls);
+  }
+}
+
+const today = () => {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
+const journalPath = () => path.join(config.logsDir, `badr_actions_${today()}.csv`);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Config
+// ─────────────────────────────────────────────────────────────────────────────
+
+test("config: human / f5 / busy sections match the spec contract", () => {
+  assert.equal(config.human.enabled, true);
+  assert.equal(config.human.stealth, true);
+  assert.equal(config.human.typos, false);
+  assert.ok(config.human.minActionMs > 0 && config.human.maxActionMs > config.human.minActionMs);
+  assert.ok(config.human.minThinkMs >= 1000 && config.human.maxThinkMs <= 7000);
+  assert.deepEqual(config.f5.backoffMs, [10000, 30000, 60000]);
+  assert.equal(config.f5.maxRetriesPerDum, 3);
+  assert.ok(config.f5.maxReconnectsPerRun >= 1);
+  assert.ok(config.f5.maxStickyRejections >= 1);
+  assert.ok(config.f5.fuseRefusals >= 1);
+  assert.ok(config.f5.blockCooldownMin >= 30);
+  assert.ok(config.busy.waitMs > 0 && config.busy.validationStuckMs > 0);
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Action journal + F5 evidence
+// ─────────────────────────────────────────────────────────────────────────────
+
+test("action journal: fixed CSV header, quoting, pid column", () => {
+  logAction("click", 'a,b "quoted"');
+  const lines = fs.readFileSync(journalPath(), "utf8").trim().split("\n");
+  assert.equal(lines[0], "timestamp,seconds_since_previous,kind,detail,pid");
+  const last = lines[lines.length - 1];
+  assert.ok(last.includes(',"a,b ""quoted""",' + process.pid), last);
+  assert.match(last, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3},/);
+});
+
+test("F5 evidence dump archives the last XHRs per frame", async () => {
+  const page = {
+    frames: () => [
+      {
+        evaluate: async () => ({
+          u: "https://badr.douane.gov.ma:40444/badr/accueil",
+          x: [{ t: 2, u: "/badr/x", s: 403, n: "xhr", head: "Request Rejected" }],
+        }),
+      },
+    ],
+  };
+  const rel = await dumpF5Evidence(page, { supportId: "123" });
+  assert.match(rel, /^logs\/badr_f5_evidence_\d{4}-\d{2}-\d{2}_\d{6}\.json$/);
+  const data = JSON.parse(
+    fs.readFileSync(path.join(config.logsDir, path.basename(rel)), "utf8"),
+  );
+  assert.equal(data.info.supportId, "123");
+  assert.equal(data.page, "https://badr.douane.gov.ma:40444/badr/accueil");
+  assert.equal(data.xhr.length, 1);
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Pacing proxy + CDP HumanLayer (human first, native fallback)
+// ─────────────────────────────────────────────────────────────────────────────
+
+test("human layer handles a click first — native Playwright click is never called", async () => {
+  const { p } = make();
+  const seen = [];
+  p.attachHuman({
+    perform: async (req) => {
+      seen.push(req);
+      return { handled: true, value: "HUMAN_OK" };
+    },
+  });
+  const raw = new Page();
+  const page = p.wrap(raw);
+  const v = await page.locator("#save").click();
+  assert.equal(v, "HUMAN_OK");
+  assert.deepEqual(raw.calls, []);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].cls, "Locator");
+  assert.equal(seen[0].method, "click");
+  assert.equal(seen[0].target._selector, "#save");
+  // CSV journal row was written before the action.
+  const rows = fs.readFileSync(journalPath(), "utf8").trim().split("\n");
+  assert.ok(rows.some((r) => r.includes(`,click,#save,${process.pid}`)), "click journal row");
+});
+
+test("human layer returns null or throws → native Playwright fallback", async () => {
+  const { p } = make();
+  p.attachHuman({ perform: async () => null });
+  const raw = new Page();
+  assert.equal(await p.wrap(raw).locator("#a").click(), undefined);
+  assert.deepEqual(raw.calls, ["click #a"]);
+
+  p.attachHuman({
+    perform: async () => {
+      throw new Error("element covered");
+    },
+  });
+  const raw2 = new Page();
+  await p.wrap(raw2).locator("#b").click();
+  assert.deepEqual(raw2.calls, ["click #b"]);
+
+  p.attachHuman(null);
+  assert.equal(p.getHuman(), null);
+});
+
+test("fill/type go through the human layer; plain reads do not", async () => {
+  const { p } = make();
+  const seen = [];
+  p.attachHuman({
+    perform: async (req) => {
+      seen.push(req.method);
+      return { handled: true, value: req.method === "fill" ? "F" : undefined };
+    },
+  });
+  const page = p.wrap(new Page());
+  assert.equal(await page.locator("#n").fill("12"), "F");
+  await page.locator("#t").type("ab");
+  assert.equal(await page.locator("#n").textContent(), "x");
+  assert.deepEqual(seen, ["fill", "type"]);
+});
+
+test("BADR_PACING=off + layer attached: still proxied for the human layer, no pacing pauses", async () => {
+  const { p, pauses } = make({ enabled: false });
+  const raw = new Page();
+  assert.equal(p.wrap(raw), raw); // no layer yet → untouched
+  const seen = [];
+  p.attachHuman({
+    perform: async (req) => {
+      seen.push(req.method);
+      return { handled: true, value: "H" };
+    },
+  });
+  const wrapped = p.wrap(raw);
+  assert.notEqual(wrapped, raw);
+  assert.equal(await wrapped.locator("#x").fill("abc"), "H");
+  assert.deepEqual(seen, ["fill"]);
+  assert.deepEqual(raw.calls, []);
+  assert.equal(pauses.length, 0);
+});
+
+test("think pause before an item (1.5–6 s, +2–5 s occasionally) + item journal row", async () => {
+  const { p, pauses } = make();
+  const saved = { ...config.human };
+  try {
+    config.human.enabled = true;
+    config.human.minThinkMs = 1500;
+    config.human.maxThinkMs = 6000;
+    await p.runItem("LTA think", async () => {});
+    const think = pauses.filter((e) => e.kind === "think-item");
+    assert.equal(think.length, 1);
+    assert.ok(think[0].ms >= 1500 && think[0].ms <= 11000, `${think[0].ms} ms`);
+
+    // HUMAN_TIMING=false → no think pause at all
+    config.human.enabled = false;
+    await p.runItem("LTA no-think", async () => {});
+    assert.equal(pauses.filter((e) => e.kind === "think-item").length, 1);
+  } finally {
+    Object.assign(config.human, saved);
+  }
+  const rows = fs.readFileSync(journalPath(), "utf8").trim().split("\n");
+  assert.ok(rows.some((r) => r.includes(`,item,LTA think,${process.pid}`)), "item journal row");
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Human timing helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+test("rand stays in range; humanPause/humanThink are no-ops when timing is off", async () => {
+  assert.equal(human.rand(5, 5), 5);
+  for (let i = 0; i < 50; i++) {
+    const v = human.rand(10, 20);
+    assert.ok(v >= 10 && v <= 20);
+  }
+  const saved = { ...config.human };
+  try {
+    config.human.enabled = false;
+    assert.equal(await human.humanThink(null), 0);
+    const t0 = Date.now();
+    await human.humanPause(null);
+    assert.ok(Date.now() - t0 < 200);
+  } finally {
+    Object.assign(config.human, saved);
+  }
+});
+
+test("humanType: clear + instant fill when timing is off, key-by-key when on", async () => {
+  const savedHuman = { ...config.human };
+  const savedEnabled = pacing.cfg.enabled;
+  const savedLayer = pacing.getHuman();
+  pacing.attachHuman(null);
+  pacing.cfg.enabled = false; // plain (unpaced) path → legacy humanType branch
+  try {
+    class TypingLocator {
+      constructor() {
+        this.calls = [];
+      }
+      async fill(v) {
+        this.calls.push(["fill", v]);
+      }
+      async click() {
+        this.calls.push(["click"]);
+      }
+      async pressSequentially(t, o) {
+        this.calls.push(["type", t, o && o.delay]);
+      }
+    }
+    config.human.enabled = false;
+    const off = new TypingLocator();
+    await human.humanType(off, "301 000");
+    assert.deepEqual(off.calls, [
+      ["fill", ""],
+      ["fill", "301 000"],
+    ]);
+
+    config.human.enabled = true;
+    config.human.typeMinMs = 60;
+    config.human.typeMaxMs = 180;
+    const on = new TypingLocator();
+    await human.humanType(on, "301 000");
+    assert.deepEqual(on.calls[0], ["click"]);
+    assert.deepEqual(on.calls[1], ["fill", ""]);
+    assert.equal(on.calls[2][0], "type");
+    assert.equal(on.calls[2][1], "301 000");
+    assert.ok(on.calls[2][2] >= 60 && on.calls[2][2] <= 180);
+  } finally {
+    Object.assign(config.human, savedHuman);
+    pacing.cfg.enabled = savedEnabled;
+    pacing.attachHuman(savedLayer);
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// F5 state machine basics
+// ─────────────────────────────────────────────────────────────────────────────
+
+test("F5 error types + challenge page detection", () => {
+  const e = new f5.BadrF5Error("refused", { kind: "rejected", supportId: "42" });
+  assert.equal(e.name, "BadrF5Error");
+  assert.equal(e.kind, "rejected");
+  assert.equal(e.supportId, "42");
+  assert.equal(f5.isF5Error(e), true);
+  assert.equal(f5.isF5Error(new Error("x")), false);
+  assert.equal(f5.isBlockedError(e), false);
+
+  assert.equal(
+    f5.challengeFromText("Please enable JavaScript Support ID is: 1234567890"),
+    "1234567890",
+  );
+  assert.equal(f5.challengeFromText("Please enable JavaScript"), "");
+  assert.equal(f5.challengeFromText("Support ID is: 777"), "777");
+  assert.equal(f5.challengeFromText("<html>normal page</html>"), null);
+});
+
+test("startup guard: active F5 cooldown refuses to start; sticky/expired are cleared", async () => {
+  const prev = process.cwd();
+  const dir = fs.mkdtempSync(path.join(TMP, "guard-"));
+  process.chdir(dir);
+  try {
+    const file = path.join(dir, "badr_block_state.json");
+    assert.equal((await f5.assertNotBlocked()).blocked, false);
+
+    await f5.writeBlockState({ reason: "too many F5 refusals (fuse)", cooldownMin: 30 });
+    assert.ok(fs.existsSync(file));
+    const logs = [];
+    await assert.rejects(
+      f5.assertNotBlocked((lvl, msg) => logs.push([lvl, msg])),
+      (err) => f5.isBlockedError(err) && /cooldown/i.test(err.message),
+    );
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0][0], "error");
+
+    // sticky login rejection: waiting never helps → cleared, not blocked
+    const future = new Date(Date.now() + 10 * 60000).toISOString();
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ blocked_at: new Date().toISOString(), reason: "Request Rejected", retry_after: future }),
+    );
+    const r = await f5.assertNotBlocked();
+    assert.equal(r.blocked, false);
+    assert.equal(fs.existsSync(file), false);
+
+    // expired cooldown → cleared, not blocked
+    await f5.writeBlockState({ reason: "old block", cooldownMin: -1 });
+    const r2 = await f5.assertNotBlocked();
+    assert.equal(r2.blocked, false);
+    assert.equal(fs.existsSync(file), false);
+  } finally {
+    process.chdir(prev);
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Run lock (one BADR bot per PC)
+// ─────────────────────────────────────────────────────────────────────────────
+
+test("run lock path honors BADR_LOCK_DIR", () => {
+  assert.equal(lockFilePath(), path.join(process.env.BADR_LOCK_DIR, "badr_bot.lock"));
+});
+
+test(
+  "run lock: a second bot is refused until the first releases",
+  { skip: process.platform !== "win32" },
+  async () => {
+    const first = await acquireRunLock();
+    assert.ok(first && !first.degraded, "first lock acquired");
+    const second = await acquireRunLock();
+    assert.equal(second, null);
+    first.release();
+    let third = null;
+    for (let i = 0; i < 20 && !third; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      third = await acquireRunLock();
+    }
+    assert.ok(third, "lock re-acquired after release");
+    third.release();
+  },
+);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Declaration tab navigator (accept confirm → wait idle → human click → verify)
+// ─────────────────────────────────────────────────────────────────────────────
+
+test("tab navigator: already visible returns true without clicking", async () => {
+  const state = { visible: true, clicked: false, linkPresent: true };
+  const page = makeTabPage(state);
+  const ok = await tabNav.switchDeclarationTab(page, "tab7", "Documents");
+  assert.equal(ok, true);
+  assert.equal(state.clicked, false);
+});
+
+test("tab navigator: clicks the tab and verifies the panel becomes displayed", async () => {
+  const savedEnabled = pacing.cfg.enabled;
+  const savedLayer = pacing.getHuman();
+  pacing.attachHuman(null);
+  pacing.cfg.enabled = false;
+  try {
+    const state = { visible: false, clicked: false, linkPresent: true };
+    const page = makeTabPage(state);
+    const ok = await tabNav.switchDeclarationTab(page, "tab3", "Préapurement DS");
+    assert.equal(ok, true);
+    assert.equal(state.clicked, true);
+  } finally {
+    pacing.cfg.enabled = savedEnabled;
+    pacing.attachHuman(savedLayer);
+  }
+});
+
+class TabLocator {
+  constructor(sel, state) {
+    this._selector = sel;
+    this.state = state;
+  }
+  first() {
+    return this;
+  }
+  async count() {
+    return this.state.linkPresent ? 1 : 0;
+  }
+  async scrollIntoViewIfNeeded() {}
+  async click() {
+    this.state.clicked = true;
+    this.state.visible = true;
+  }
+}
+
+function makeTabPage(state) {
+  const frame = {
+    evaluate: async (fn) => {
+      const src = String(fn);
+      if (src.includes("ui-blockui")) return false; // framesBusy
+      if (src.includes("getElementById(panelId)")) return state.visible; // tabPanelVisible
+      if (src.includes("ui-tabs-active")) {
+        return {
+          url: "ded_gestion.xhtml",
+          active: "tab",
+          panel: state.visible ? "block" : "none",
+          htmlLen: 1000,
+          f5: 0,
+        };
+      }
+      return null;
+    },
+    locator: (sel) => new TabLocator(sel, state),
+  };
+  return {
+    frames: () => [frame],
+    on() {},
+    async waitForTimeout() {},
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Stealth script + keyboard layout
+// ─────────────────────────────────────────────────────────────────────────────
+
+test("stealth script removes automation leftovers and hides webdriver", () => {
+  assert.equal(typeof stealth.STEALTH_SOURCE, "string");
+  assert.ok(stealth.STEALTH_SOURCE.includes("webdriver"));
+  assert.ok(stealth.STEALTH_SOURCE.includes("cdc_"));
+  assert.ok(stealth.STEALTH_SOURCE.includes("__playwright__binding__"));
+  assert.equal(typeof stealth.badrStealthScript, "function");
+  const { minJerk } = stealth._internals;
+  assert.equal(minJerk(0), 0);
+  assert.equal(minJerk(1), 1);
+  assert.ok(Math.abs(minJerk(0.5) - 0.5) < 1e-9);
+});
+
+test("keyboard layout maps letters/digits/space (fallback when Windows map is off)", () => {
+  const kl = new stealth.KeyLayout({ useWindows: false });
+  const a = kl.key("a");
+  assert.equal(a.code, "KeyA");
+  assert.equal(a.vk, 65);
+  assert.equal(a.shift, false);
+  const A = kl.key("A");
+  assert.equal(A.key, "A");
+  assert.equal(A.shift, true);
+  const one = kl.key("1");
+  assert.equal(one.code, "Digit1");
+  assert.equal(one.vk, 49);
+  const sp = kl.key(" ");
+  assert.equal(sp.code, "Space");
+  assert.equal(sp.vk, 32);
+  assert.equal(kl.key("é"), null);
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Flow step guard: F5 abort → recovery, hard stop → cooldown, normal → result
+// ─────────────────────────────────────────────────────────────────────────────
+
+function makeDum(conn) {
+  const dum = Object.create(BADRDumNormalPartiel.prototype);
+  dum.badrConn = conn;
+  dum.page = { waitForTimeout: async () => {} };
+  dum._checkBadrError = async () => false;
+  return dum;
+}
+
+function makeConn(over = {}) {
+  const calls = [];
+  return {
+    calls,
+    lastF5XhrInfo: { supportId: "SID-1" },
+    lastF5ChallengeInfo: null,
+    lastSupportId: "SID-0",
+    f5Since: () => false,
+    f5ChallengeSince: () => false,
+    recoverAfterF5: async (reason) => {
+      calls.push(["recover", reason]);
+      return {};
+    },
+    noteF5Stop: async (err) => {
+      calls.push(["stop", err.kind]);
+    },
+    navigateToAccueil: async () => {
+      calls.push(["accueil"]);
+    },
+    ...over,
+  };
+}
+
+test("flow guard: step error while F5 refused the AJAX call → recovery + BadrSessionError", async () => {
+  const conn = makeConn({ f5Since: () => true });
+  const dum = makeDum(conn);
+  await assert.rejects(
+    dum._guardStep("etape_test", async () => {
+      throw new Error("locator.click: Timeout 30000ms exceeded");
+    }, conn),
+    (e) => e instanceof BadrSessionError && /^F5 abort pendant: etape_test$/.test(e.message),
+  );
+  assert.deepEqual(conn.calls, [["recover", "etape_test (pendant)"]]);
+});
+
+test("flow guard: step succeeds but F5 answered its AJAX call → abort, never continue", async () => {
+  let hit = false;
+  const conn = makeConn({ f5Since: () => hit });
+  const dum = makeDum(conn);
+  await assert.rejects(
+    dum._guardStep("step6_documents", async () => {
+      hit = true;
+      return "ok";
+    }, conn),
+    (e) => e instanceof BadrSessionError && /^F5 abort après: step6_documents$/.test(e.message),
+  );
+  assert.deepEqual(conn.calls, [["recover", "step6_documents (après)"]]);
+});
+
+test("flow guard: hard-stop F5 error records the cooldown and propagates", async () => {
+  const conn = makeConn();
+  const dum = makeDum(conn);
+  const fuse = new f5.BadrF5Error("fuse tripped", { kind: "fuse", supportId: "SID-1" });
+  await assert.rejects(
+    dum._guardStep("step1", async () => {
+      throw fuse;
+    }, conn),
+    (e) => e === fuse,
+  );
+  assert.deepEqual(conn.calls, [["stop", "fuse"]]);
+});
+
+test("flow guard: F5 abort during recovery rethrows a hard-stop error", async () => {
+  const conn = makeConn({ f5Since: () => true });
+  conn.recoverAfterF5 = async () => {
+    throw new f5.BadrF5Error("max retries", { kind: "session" });
+  };
+  const dum = makeDum(conn);
+  await assert.rejects(
+    dum._guardStep("step1", async () => {
+      throw new f5.BadrF5Error("refused", { kind: "rejected" });
+    }, conn),
+    (e) => f5.isF5Error(e) && e.kind === "session",
+  );
+});
+
+test("flow guard: normal step returns its result", async () => {
+  const conn = makeConn();
+  const dum = makeDum(conn);
+  const res = await dum._guardStep("ok_step", async () => 42, conn);
+  assert.equal(res, 42);
+  assert.deepEqual(conn.calls, []);
+});

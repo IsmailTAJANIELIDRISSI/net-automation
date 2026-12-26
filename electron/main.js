@@ -18,6 +18,14 @@ const config = require("../src/config/config");
 const { createLogger } = require("../src/utils/logger");
 // BADR pacing: think pauses, rate limit, one LTA at a time, stop when blocked.
 const badrPacing = require("../src/badr/badrPacing");
+// BADR F5 guard (block cooldown file, hard-stop errors) + one-bot-at-a-time
+// run lock shared with the sign app (%LOCALAPPDATA%\MedAfrica\badr_bot.lock).
+const {
+  assertNotBlocked,
+  isF5Error,
+  writeBlockState,
+} = require("../src/badr/badrF5");
+const { acquireRunLock } = require("../src/badr/runLock");
 // TEMPORARY (BADR down): PortNet-only mode — every BADR step is skipped, the BADR
 // code stays in place. See config.badr.offline / BADR_OFFLINE.
 const BADR_OFFLINE = !!config.badr.offline;
@@ -73,6 +81,21 @@ function checkEnvConfig() {
 
 // ── Dev / Prod detection ─────────────────────────────────────────────────────
 const isDev = process.env.NODE_ENV === "development" || !app.isPackaged;
+
+// ── Single instance ──────────────────────────────────────────────────────────
+// Two copies of the app would share the same BADR account and Edge profile
+// (double AJAX calls → F5 refusals). A second launch only focuses the window.
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+}
+app.on("second-instance", () => {
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+});
 
 let mainWindow = null;
 
@@ -176,6 +199,7 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  if (!gotSingleInstanceLock) return;
   createWindow();
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -394,6 +418,10 @@ async function ensurePortnetSession() {
   return sharedPortnetPage;
 }
 
+// Held while this app drives BADR (acquired in ensureBadrSession, released in
+// closeSharedSessions/before-quit). null = not acquired yet.
+let badrRunLock = null;
+
 async function ensureBadrSession() {
   // BADR off: last safety net — nothing may open a BADR session.
   if (BADR_OFFLINE) throw new Error(BADR_OFFLINE_MSG);
@@ -404,6 +432,31 @@ async function ensureBadrSession() {
     return sharedBadrConn;
   }
 
+  // Startup guard (badr_block_state.json, written when the F5 fuse tripped or
+  // the IP got blocked): while the cooldown has not expired, refuse to start —
+  // hammering a penalised IP only extends the block.
+  await assertNotBlocked((level, msg) => {
+    const lvl = level === "error" ? "error" : level === "warn" ? "warn" : "info";
+    sendLog(lvl, "BADR", msg);
+  });
+
+  // One BADR bot at a time across this PC (same lock file as the sign app):
+  // two bots driving the same account/Edge profile = AJAX bursts → F5.
+  if (!badrRunLock) {
+    badrRunLock = await acquireRunLock();
+    if (!badrRunLock) {
+      sendLog(
+        "error",
+        "BADR",
+        "Un autre bot BADR tourne déjà sur ce PC — BADR non démarré (fermez l'autre application puis relancez).",
+      );
+      throw new Error("Un autre bot BADR tourne déjà sur ce PC");
+    }
+    if (badrRunLock.file) {
+      sendLog("info", "BADR", `Verrou BADR obtenu (${badrRunLock.file}).`);
+    }
+  }
+
   if (!sharedBadrConn) {
     sharedBadrConn = new BADRConnection();
   }
@@ -411,6 +464,20 @@ async function ensureBadrSession() {
   try {
     await sharedBadrConn.connect();
   } catch (err) {
+    // F5 refused the login / the IP is blocked / sticky rejection: never retry
+    // (a fresh attempt only deepens the block) — record the cooldown and stop.
+    if (isF5Error(err) && ["ipblock", "login", "sticky", "fuse"].includes(err.kind)) {
+      if (err.kind !== "fuse") {
+        const cooldownMin = config.f5?.blockCooldownMin ?? 30;
+        await writeBlockState({ reason: err.message, cooldownMin }).catch(() => {});
+        sendLog(
+          "error",
+          "BADR",
+          `⛔ F5 a bloqué le login (${err.kind}) — refroidissement ${cooldownMin} min écrit (badr_block_state.json). Ne pas relancer avant expiration.`,
+        );
+      }
+      throw err;
+    }
     sendLog(
       "warn",
       "BADR",
@@ -433,6 +500,14 @@ async function closeSharedSessions() {
     await sharedBadrConn.disconnect().catch(() => {});
     sharedBadrConn.kill();
     sharedBadrConn = null;
+  }
+  if (badrRunLock) {
+    try {
+      badrRunLock.release();
+    } catch {
+      /* ignore */
+    }
+    badrRunLock = null;
   }
 }
 
@@ -2797,6 +2872,9 @@ async function runPartielDumFlowImpl(acheminement) {
       };
       const dum = new BADRDumNormalPartiel(badrConn.page);
       try {
+        // Fuse tripped (too many F5 refusals without progress since the last
+        // DUM signed): stop before sending one more request.
+        if (typeof badrConn.throwIfFuse === "function") badrConn.throwIfFuse();
         await dum.run(
           attemptAch,
           badrConn,
@@ -2812,10 +2890,13 @@ async function runPartielDumFlowImpl(acheminement) {
       } catch (err) {
         if (err instanceof BadrSessionError && attempt < MAX_BADR_RETRIES) {
           const wait = badrPacing.backoffMs(attempt); // ≈30 s, then ≈2 min
+          const f5Abort = /^F5 abort/.test(String(err.message || ""));
           sendLog(
             "warn",
             "Automation",
-            `BADR erreur interne détectée — tentative ${attempt + 1}/${MAX_BADR_RETRIES} dans ${Math.round(wait / 1000)} s…`,
+            f5Abort
+              ? `F5 a refusé une requête — retour à l'Accueil effectué, tentative ${attempt + 1}/${MAX_BADR_RETRIES} dans ${Math.round(wait / 1000)} s…`
+              : `BADR erreur interne détectée — tentative ${attempt + 1}/${MAX_BADR_RETRIES} dans ${Math.round(wait / 1000)} s…`,
           );
           await badrPacing.sleep(wait);
           continue;
@@ -2857,6 +2938,26 @@ async function runPartielDumFlowImpl(acheminement) {
   } catch (err) {
     const paused = badrPausedResult(id, folderPath, err);
     if (paused) return paused;
+    // F5 hard stop (fuse / sticky exhausted / reconnect budget spent / IP block
+    // / refused login): the connection already persisted the cooldown — stop
+    // here with a clear message instead of a generic error.
+    if (
+      isF5Error(err) &&
+      ["fuse", "sticky", "session", "ipblock", "login"].includes(err.kind)
+    ) {
+      await writeBlockState({
+        reason: err.message,
+        cooldownMin: config.f5?.blockCooldownMin ?? 30,
+      }).catch(() => {});
+      sendLog(
+        "error",
+        "BADR",
+        `⛔ F5 STOP — ${err.message} — BADR en refroidissement, ne pas relancer avant expiration.`,
+      );
+      updateAutomationState(folderPath, { phase: "error", error: err.message });
+      sendProgress(id, "error", { error: err.message });
+      return { success: false, f5Stopped: true, error: err.message };
+    }
     // Préapurement poids/colis mismatch: badrDumNormalPartiel persisted a
     // `poidsMismatch` (with the lots screenshot) + the right phase before
     // throwing. Email the operator once and reflect the proper card status,

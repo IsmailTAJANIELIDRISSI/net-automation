@@ -20,10 +20,16 @@
  *     HTTP 429/403, navigation timeouts) ALL BADR activity stops for 45 min,
  *     the operator is notified (event "paused") and the state is shared with
  *     the other apps (a restart does not resume early);
- *   - every BADR action is logged with a timestamp (logs/badr-actions-*.log).
+ *   - every BADR action is logged with a timestamp (logs/badr-actions-*.log)
+ *     and to the Python-compatible CSV journal (logs/badr_actions_*.csv).
  *
- * No stealth of any kind: no user-agent / fingerprint change, no proxy, no
- * captcha handling. Only HOW FAST and HOW OFTEN.
+ * Human layer (HUMAN_BEHAVIOUR_SPEC.md): when the CDP human-emulation layer is
+ * attached (humanLayer.installHumanLayer → attachHuman(layer)), every paced
+ * click / fill / type / press / setInputFiles is offered to HumanLayer.perform()
+ * first — real CDP mouse & keyboard input, see badrStealth.js — and falls back
+ * to the native Playwright call when the layer refuses (best effort; the flows
+ * keep working). No user-agent / fingerprint change, no proxy, no captcha
+ * handling: only HOW the input is sent, HOW FAST and HOW OFTEN.
  */
 const fs = require("fs");
 const os = require("os");
@@ -32,6 +38,7 @@ const EventEmitter = require("events");
 const { AsyncLocalStorage } = require("async_hooks");
 const config = require("../config/config");
 const { createLogger } = require("../utils/logger");
+const { logAction } = require("./actionLog");
 
 const log = createLogger("BADRPacing");
 
@@ -51,6 +58,11 @@ const SERVER_ACTIONS = new Set([
 ]);
 // Local typing: focus pause, not rate-limited.
 const TYPING_ACTIONS = new Set(["fill", "clear", "pressSequentially", "type", "insertText"]);
+// Methods the CDP HumanLayer can perform with real input (badrStealth.js
+// HUMAN_METHODS). Anything else stays on the native Playwright path.
+const HUMAN_METHODS = new Set([
+  "click", "dblclick", "fill", "clear", "pressSequentially", "type", "press", "setInputFiles",
+]);
 // Waits started BEFORE a paced click (Promise.all([waitForEvent, click])) get
 // the pacing time added, so the pause can't make them time out.
 const EVENT_WAITS = new Set([
@@ -106,6 +118,17 @@ class BADRPacing extends EventEmitter {
     this._holdingItemLock = false;
     this._lastHeartbeat = 0;
     this._limitLogged = 0;
+    this._human = null; // CDP HumanLayer attached by humanLayer.installHumanLayer()
+  }
+
+  /** Attach (or detach with null) the CDP HumanLayer used by _pacedCall. */
+  attachHuman(layer) {
+    this._human = layer || null;
+  }
+
+  /** The attached CDP HumanLayer, or null. */
+  getHuman() {
+    return this._human;
   }
 
   // ── Random delays ───────────────────────────────────────────────────────
@@ -454,6 +477,9 @@ class BADRPacing extends EventEmitter {
     await this._acquireItemLock(label);
     this._itemsRunning++;
     try {
+      // Human "think time" before the item (HUMAN_BEHAVIOUR_SPEC.md R9):
+      // 1.5–6 s, 1/6 chance of +2–5 s — then the pause after the previous item.
+      await this._humanThinkPause(label);
       // Pause after the previous item, then the per-hour cap.
       const lastEnd = this._readState().lastItemEndAt || 0;
       if (this.now() - lastEnd < 5 * 60000) {
@@ -477,6 +503,14 @@ class BADRPacing extends EventEmitter {
       }
       this.assertNotPaused();
       this._logLine("ITEM", "start", label);
+      // Python-compatible journal: one "item" row per item start (badr_actions CSV).
+      if (this.cfg.enabled) {
+        try {
+          logAction("item", label);
+        } catch {
+          /* the journal must never break a run */
+        }
+      }
       return await this._als.run({ item: label }, fn);
     } finally {
       this._itemsRunning--;
@@ -486,6 +520,18 @@ class BADRPacing extends EventEmitter {
       }).catch(() => {});
       this._releaseItemLock();
     }
+  }
+
+  /** Variable think time before an item: U(1.5–6 s) + 1/6 chance of +2–5 s. */
+  async _humanThinkPause(label = "") {
+    const h = config.human || {};
+    if (h.enabled === false) return 0;
+    const lo = h.minThinkMs ?? 1500;
+    const hi = h.maxThinkMs ?? 6000;
+    let ms = Math.round(lo + this.random() * (hi - lo));
+    if (this.random() < 1 / 6) ms += Math.round(2000 + this.random() * 3000);
+    await this._pause("think-item", ms, label);
+    return ms;
   }
 
   async _acquireItemLock(label) {
@@ -547,7 +593,7 @@ class BADRPacing extends EventEmitter {
 
   /** Pacing proxy for a Playwright Page/Context/Frame/Locator/…; same proxy each time. */
   wrap(obj) {
-    if (!this.cfg.enabled || !obj || typeof obj !== "object") return obj;
+    if ((!this.cfg.enabled && !this._human) || !obj || typeof obj !== "object") return obj;
     if (this._raw.has(obj)) return obj;
     if (!WRAPPED_CLASSES.has(obj.constructor?.name)) return obj;
     let proxy = this._proxies.get(obj);
@@ -617,18 +663,43 @@ class BADRPacing extends EventEmitter {
   async _pacedCall(target, cls, method, fn, args) {
     this.assertNotPaused();
     const what = describe(target, cls, method, args);
-    if (SERVER_ACTIONS.has(method)) {
-      await this.thinkPause(what);
-      await this.rateLimit(what);
-      this.assertNotPaused(); // may have tripped during the pause
-    } else {
-      await this.focusPause(what);
+    const server = SERVER_ACTIONS.has(method);
+    // Python-compatible action journal (logs/badr_actions_YYYY-MM-DD.csv) —
+    // written BEFORE the pacing wait, best-effort (never breaks a run).
+    // kind "click" = paced action, kind "type" = typing (journal only).
+    if (this.cfg.enabled || this._human) {
+      try {
+        logAction(server ? "click" : "type", what.slice(0, server ? 120 : 80));
+      } catch {
+        /* ignore */
+      }
+    }
+    if (this.cfg.enabled) {
+      if (server) {
+        await this.thinkPause(what);
+        await this.rateLimit(what);
+        this.assertNotPaused(); // may have tripped during the pause
+      } else {
+        await this.focusPause(what);
+      }
     }
     this._lastActionAt = this.now();
     this._heartbeat();
-    this._logLine(SERVER_ACTIONS.has(method) ? "ACTION" : "TYPE", method, what);
+    this._logLine(server ? "ACTION" : "TYPE", method, what);
     this.onEvent?.({ t: this.now(), type: "action", method, what });
     try {
+      // CDP human layer first (real mouse/keyboard input); null → native path.
+      if (this._human && HUMAN_METHODS.has(method)) {
+        let handled = null;
+        try {
+          handled = await this._human.perform({ target, cls, method, args });
+        } catch (e) {
+          log.debug(`human ${method} failed — native Playwright fallback`, {
+            message: e.message,
+          });
+        }
+        if (handled) return handled.value;
+      }
       if ((method === "pressSequentially" || method === "type") && typeof args[0] === "string") {
         const opts = args[1] && typeof args[1] === "object" ? args[1] : {};
         for (const ch of args[0]) {

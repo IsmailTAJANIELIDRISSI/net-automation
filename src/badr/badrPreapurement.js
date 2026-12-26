@@ -12,6 +12,7 @@
 
 const config = require("../config/config");
 const { createLogger } = require("../utils/logger");
+const { switchDeclarationTab } = require("./tabNav");
 
 const log = createLogger("BADRPreapurement");
 
@@ -155,7 +156,15 @@ class BADRPreapurement {
     const normalizedRefNumber = this._normalizeLotReference(refNumber);
 
     log.info("Clicking Préapurement DS tab…");
-    await iframe.locator("a[href='#mainTab\\:tab3']").click();
+    // Human tab navigator (accept confirm → wait idle → human click → verify the
+    // panel is displayed), plain locator click as fallback.
+    let tabOk = false;
+    try {
+      tabOk = await switchDeclarationTab(this.page, "tab3", "Préapurement DS");
+    } catch (tabErr) {
+      log.warn(`Onglet Préapurement DS — navigation humaine en échec: ${tabErr.message}`);
+    }
+    if (!tabOk) await iframe.locator("a[href='#mainTab\\:tab3']").click();
     await this.page.waitForTimeout(800);
 
     // Série: strip leading zeros → plain number (e.g. '0003064' → '3064')

@@ -17,6 +17,8 @@ const fs = require("fs");
 const os = require("os");
 const { createLogger } = require("../utils/logger");
 const pacing = require("./badrPacing");
+const { switchDeclarationTab } = require("./tabNav");
+const { BadrF5Error, isF5Error } = require("./badrF5");
 const { fetchMADRate, roundBADR } = require("../utils/exchangeRate");
 const {
   compressPdfForAnnex,
@@ -80,6 +82,7 @@ class BADRDumNormalPartiel {
    *   after the precheck, never on a retry (the retry path went to Accueil).
    */
   async run(ach, badrConn, updateState, opts = {}) {
+    this.badrConn = badrConn || this.badrConn || null;
     const iframe = this.page.frameLocator("#iframeMenu");
     const phase = ach.automationState?.phase || "";
     const freshStart =
@@ -244,6 +247,8 @@ class BADRDumNormalPartiel {
         dumCle: result.cle,
       });
       log.info("DUM Normale Partiel — PDF saved", { pdfPath: result.destPath });
+      // Progress: reset the F5 fuse counter and clear any cooldown file.
+      if (badrConn?.noteProgress) await badrConn.noteProgress().catch(() => {});
     }
 
     // ── Scellés are NOT declared here automatically ────────────────────────
@@ -402,6 +407,7 @@ class BADRDumNormalPartiel {
    * caller treats that as "check unavailable" and carries on with the normal flow.
    */
   async precheckLots(ach, badrConn) {
+    this.badrConn = badrConn || this.badrConn || null;
     const iframe = this.page.frameLocator("#iframeMenu");
     await this._guardStep(
       "precheck_open_declaration",
@@ -416,10 +422,53 @@ class BADRDumNormalPartiel {
   }
 
   async _guardStep(label, stepFn, badrConn) {
+    const conn = badrConn || this.badrConn || null;
+    const stepStart = Date.now();
+    const f5Hit = () =>
+      !!(conn && typeof conn.f5Since === "function" && conn.f5Since(stepStart));
+    const hardStopF5 = (err) =>
+      isF5Error(err) &&
+      ["fuse", "sticky", "session", "ipblock", "login"].includes(err.kind);
+    const abortF5 = async (phase) => {
+      log.warn(
+        `F5 a refusé la requête ${phase} "${label}" — abandon de l'étape (récupération Accueil / reload, règles F5)…`,
+        {
+          supportId:
+            conn?.lastF5ChallengeInfo?.supportId ||
+            conn?.lastF5XhrInfo?.supportId ||
+            conn?.lastSupportId ||
+            "?",
+        },
+      );
+      if (conn && typeof conn.recoverAfterF5 === "function") {
+        try {
+          await conn.recoverAfterF5(`${label} (${phase})`);
+        } catch (recErr) {
+          if (hardStopF5(recErr)) throw recErr;
+          log.warn("F5 recovery could not reach Accueil — aborting the step", {
+            error: String(recErr?.message || recErr).split("\n")[0],
+          });
+        }
+      }
+      throw new BadrSessionError(`F5 abort ${phase}: ${label}`);
+    };
     let result;
     try {
       result = await stepFn();
     } catch (err) {
+      // Hard-stop F5 errors (fuse / sticky exhausted / reconnect spent / IP
+      // block / refused login) abort the whole run — persist the IP cooldown
+      // first (badr_block_state.json) so the next launch is refused until it
+      // expires.
+      if (hardStopF5(err)) {
+        if (conn && typeof conn.noteF5Stop === "function") {
+          await conn.noteF5Stop(err).catch(() => {});
+        }
+        throw err;
+      }
+      // F5 refusal / JS challenge answered a request of this step (rule R14:
+      // abort at once, never retry on the stuck DOM) → one reload recovery.
+      if (isF5Error(err) || f5Hit()) await abortF5("pendant");
       if (await this._checkBadrError()) {
         log.warn(
           `BADR erreur interne pendant "${label}" — récupération vers Accueil…`,
@@ -430,6 +479,9 @@ class BADRDumNormalPartiel {
       }
       throw err;
     }
+    // Post-step: an F5 refusal answered the AJAX call of this step (the
+    // PrimeFaces callback never fired; the veil may still be up) → abort.
+    if (f5Hit()) await abortF5("après");
     // Post-step check: banner can appear after a successful action
     if (await this._checkBadrError()) {
       log.warn(
@@ -440,6 +492,30 @@ class BADRDumNormalPartiel {
       throw new BadrSessionError(`BADR session error after: ${label}`);
     }
     return result;
+  }
+
+  /**
+   * Activate a declaration tab the way the human tab navigator (tabNav.js)
+   * does: accept confirm() → wait idle → human click → verify the panel is
+   * really displayed (retries ×3). Falls back to the plain locator click when
+   * the navigator cannot run. Never throws.
+   */
+  async _openTab(iframe, tabId, label = "") {
+    let ok = false;
+    try {
+      ok = await switchDeclarationTab(this.page, tabId, label || tabId);
+    } catch (err) {
+      log.warn(`Onglet ${label || tabId} — navigation humaine en échec, clic direct`, {
+        error: String(err?.message || err).split("\n")[0],
+      });
+    }
+    if (!ok) {
+      await iframe
+        .locator(`a[href='#mainTab:${tabId}']`)
+        .click()
+        .catch(() => {});
+    }
+    return ok;
   }
 
   // ── Phase guard ──────────────────────────────────────────────────────────
@@ -678,7 +754,7 @@ class BADRDumNormalPartiel {
 
   async _step3_transport(iframe) {
     log.info("Step 3 — Filling Moyen de Transport tab…");
-    await iframe.locator("a[href='#mainTab:tab11']").click();
+    await this._openTab(iframe, "tab11", "Transport");
     await iframe.locator("#mainTab\\:form11").waitFor({ timeout: 10000 });
 
     // Check "Sans moyen de transport"
@@ -703,7 +779,7 @@ class BADRDumNormalPartiel {
 
   async _step4_caution(iframe) {
     log.info("Step 4 — Filling Caution tab…");
-    await iframe.locator("a[href='#mainTab:tab2']").click();
+    await this._openTab(iframe, "tab2", "Caution");
     await iframe.locator("#mainTab\\:form2").waitFor({ timeout: 10000 });
 
     // Numéro décision selectonemenu
@@ -730,7 +806,7 @@ class BADRDumNormalPartiel {
 
   async _step5_preapurement(iframe, ach) {
     log.info("Step 5 — Filling Préapurement DS tab…");
-    await iframe.locator("a[href='#mainTab:tab3']").click();
+    await this._openTab(iframe, "tab3", "Préapurement DS");
     await iframe.locator("#mainTab\\:form3").waitFor({ timeout: 10000 });
     await this.page.waitForTimeout(500);
 
@@ -1030,7 +1106,7 @@ class BADRDumNormalPartiel {
     // it is idle, or the annex upload is processed against a busy view and
     // dropped (seen 11/12 + 14/12 — a manual retry later always worked).
     await this._waitBadrIdle(iframe, "avant l'onglet Documents");
-    await iframe.locator("a[href='#mainTab:tab7']").click();
+    await this._openTab(iframe, "tab7", "Documents");
     await iframe.locator("#mainTab\\:form7").waitFor({ timeout: 10000 });
     await this.page.waitForTimeout(500);
     await this._waitBadrIdle(iframe, "onglet Documents");
@@ -1214,7 +1290,26 @@ class BADRDumNormalPartiel {
       (await this.page.locator(".ui-blockui-content:visible").count().catch(() => 0));
     const deadline = Date.now() + maxMs;
     let logged = false;
+    const f5Since = Date.now() - 2000;
     while (Date.now() < deadline) {
+      // F5 refused the AJAX call we are waiting on (or tripped the fuse): the
+      // PrimeFaces callback will never fire and the overlay will never clear —
+      // stop waiting at once so _guardStep runs the F5 recovery.
+      if (this.badrConn?.f5FuseTripped?.()) this.badrConn.throwIfFuse?.();
+      if (this.badrConn?.f5Since?.(f5Since)) {
+        const challenge = !!this.badrConn.f5ChallengeSince?.(f5Since);
+        const info =
+          (challenge
+            ? this.badrConn.lastF5ChallengeInfo
+            : this.badrConn.lastF5XhrInfo) || {};
+        throw new BadrF5Error(
+          `F5 ${challenge ? "challenge" : "Request Rejected"} pendant l'attente BADR (${label}) — support ID ${info.supportId || "?"}`,
+          {
+            kind: challenge ? "challenge" : "rejected",
+            supportId: info.supportId || "",
+          },
+        );
+      }
       if ((await busy()) === 0) {
         // Stay idle a moment: chained AJAX calls show the spinner again.
         await this.page.waitForTimeout(800);
@@ -1295,7 +1390,7 @@ class BADRDumNormalPartiel {
         );
         await pacing.unwrap(this.page).waitForTimeout(backoff);
         // Re-open the Documents tab so the annex form is fresh.
-        await iframe.locator("a[href='#mainTab:tab7']").click().catch(() => {});
+        await this._openTab(iframe, "tab7", "Documents (retry)").catch(() => {});
         await iframe.locator("#mainTab\\:form7").waitFor({ timeout: 10000 }).catch(() => {});
         await this._waitBadrIdle(iframe, `onglet Documents (tentative ${attempt})`);
       }
@@ -1616,7 +1711,7 @@ class BADRDumNormalPartiel {
 
   async _step8_demandes(iframe, ach) {
     log.info("Step 7 — Updating Demandes diverses…");
-    await iframe.locator("a[href='#mainTab:tab4']").click();
+    await this._openTab(iframe, "tab4", "Demandes diverses");
     await iframe.locator("#mainTab\\:form4").waitFor({ timeout: 10000 });
     await this.page.waitForTimeout(500);
 
@@ -1664,7 +1759,7 @@ class BADRDumNormalPartiel {
 
   async _step9_articles(iframe, ach) {
     log.info("Step 8 — Filling Articles tab…");
-    await iframe.locator("a[href='#mainTab:tab1']").click();
+    await this._openTab(iframe, "tab1", "Articles");
     await iframe.locator("#mainTab\\:form1").waitFor({ timeout: 10000 });
     await this.page.waitForTimeout(500);
 
@@ -1781,10 +1876,7 @@ class BADRDumNormalPartiel {
     log.info("Step 9 — Reading declaration reference before print…");
 
     // Navigate to Entête tab so the reference table is in the DOM
-    await iframe
-      .locator("a[href='#mainTab:tab0']")
-      .click()
-      .catch(() => {});
+    await this._openTab(iframe, "tab0", "Entête").catch(() => {});
     await this.page.waitForTimeout(600);
 
     const dumRefParts = await this._readDumRef(iframe);
@@ -1899,7 +1991,7 @@ class BADRDumNormalPartiel {
   // the Entête tab so Step 2's fields are visible/editable.
   async _openEnteteTab(iframe) {
     log.info("Step 2 — Ouverture de l'onglet Entête…");
-    await iframe.locator("a[href='#mainTab:tab0']").click();
+    await this._openTab(iframe, "tab0", "Entête");
     await iframe
       .locator("#mainTab\\:form0\\:nomOperateurExpediteur")
       .waitFor({ state: "visible", timeout: 10000 });
@@ -1910,10 +2002,7 @@ class BADRDumNormalPartiel {
   // Called only when actualPoids differs from manifest by ≤ 1 kg.
   async _correctEntePoids(iframe, poids) {
     log.info(`Correcting Entête poids brut → ${poids} kg…`);
-    await iframe
-      .locator("a[href='#mainTab:tab0']")
-      .click()
-      .catch(() => {});
+    await this._openTab(iframe, "tab0", "Entête").catch(() => {});
     await iframe.locator("#mainTab\\:form0").waitFor({ timeout: 10000 });
     await this._fillClearType(
       iframe,

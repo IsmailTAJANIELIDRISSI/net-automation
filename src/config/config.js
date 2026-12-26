@@ -42,14 +42,16 @@ const config = {
     operateurLabel:
       process.env.BADR_OPERATEUR_LABEL ||
       "CIE NATIONALE ROYAL AIR MAROC(81/9667)",
-    // ── TEMPORARY: BADR down → PortNet-only mode (brahim, 2026-12-21) ─────────
-    // ON: the app never opens/touches BADR. DS Combinée takes séquence, poids and
-    // nb colis from the card (operator confirms them ✓), submits PortNet, follows
-    // the status and emails "LTA acceptée" — the operator declares the scellés on
-    // BADR by hand. Partiel LTAs (100 % BADR) are refused. All BADR logic is kept
-    // and simply skipped. To go back: BADR_OFFLINE=off in .env (or flip default).
-    offline: !["off", "false", "0"].includes(
-      String(process.env.BADR_OFFLINE ?? "on").trim().toLowerCase(),
+    // ── BADR down → PortNet-only mode (brahim, 2026-12-21; default OFF since
+    // 2026-12-25, BADR back to normal) ──────────────────────────────────────────
+    // When ON: the app never opens/touches BADR. DS Combinée takes séquence, poids
+    // and nb colis from the card (operator confirms them ✓), submits PortNet,
+    // follows the status and emails "LTA acceptée" — the operator declares the
+    // scellés on BADR by hand. Partiel LTAs (100 % BADR) are refused. All BADR
+    // logic is kept and simply skipped. To pause BADR again: BADR_OFFLINE=on in
+    // .env (or flip the default below to "on").
+    offline: ["on", "true", "1"].includes(
+      String(process.env.BADR_OFFLINE ?? "off").trim().toLowerCase(),
     ),
   },
 
@@ -85,6 +87,52 @@ const config = {
       (process.env.ProgramData
         ? require("path").join(process.env.ProgramData, "MedAfrica", "badr-pacing")
         : require("path").join(require("os").tmpdir(), "medafrica-badr-pacing")),
+  },
+
+  // ── BADR HUMAN BEHAVIOUR ──────────────────────────────────────────────────
+  // Human timing helpers + CDP human layer (src/badr/badrStealth.js,
+  // humanLayer.js, human.js — see HUMAN_BEHAVIOUR_SPEC.md). The layer drives
+  // the real Edge over CDP with real mouse / keyboard / wheel / file-chooser
+  // input and installs the anti-remnant script on every document.
+  // NOTE: rate caps, think pauses and item spacing are NOT here — they stay in
+  // `badrPacing` above (stricter than the reference app and shared across the
+  // apps on this PC: 15 actions/min, 12 items/h, 1–2.5 s think, 4–8 s long
+  // pause every 10–15 actions, 8–20 s between items).
+  human: {
+    enabled:
+      String(process.env.HUMAN_TIMING ?? "true").trim().toLowerCase() !== "false",
+    stealth:
+      String(process.env.HUMAN_STEALTH ?? "true").trim().toLowerCase() !== "false",
+    typos: ["1", "true", "on"].includes(
+      String(process.env.HUMAN_TYPOS ?? "false").trim().toLowerCase(),
+    ),
+    minActionMs: int("HUMAN_ACTION_MIN_MS", 350),
+    maxActionMs: int("HUMAN_ACTION_MAX_MS", 1400),
+    typeMinMs: int("HUMAN_TYPE_MIN_MS", 60),
+    typeMaxMs: int("HUMAN_TYPE_MAX_MS", 180),
+    minThinkMs: int("HUMAN_THINK_MIN_MS", 1500),
+    maxThinkMs: int("HUMAN_THINK_MAX_MS", 6000),
+  },
+
+  // ── BADR F5 (BIG-IP ASM) state machine ────────────────────────────────────
+  // Budgets from HUMAN_BEHAVIOUR_SPEC.md §13.2 — never retry forever:
+  // F5 abort → reload → resume ≤ 3/DUM; ≤ 1 reconnect/run; ≤ 2 sticky
+  // recoveries; fuse 8 refusals with no DUM completed → 30 min cooldown.
+  f5: {
+    backoffMs: [10000, 30000, 60000], // before each F5 retry (±20 %)
+    maxRetriesPerDum: 3,
+    maxReconnectsPerRun: int("BADR_F5_MAX_RECONNECTS", 1),
+    maxStickyRejections: int("BADR_F5_MAX_STICKY", 2),
+    fuseRefusals: int("BADR_F5_FUSE_REFUSALS", 8),
+    blockCooldownMin: int("BADR_BLOCK_COOLDOWN_MIN", 30),
+  },
+
+  // ── BADR busy / stuck waits (HUMAN_BEHAVIOUR_SPEC.md §10.2) ───────────────
+  busy: {
+    waitMs: int("BADR_BUSY_WAIT_MS", 300000),
+    retryPauseMs: int("BADR_BUSY_RETRY_PAUSE_MS", 15000),
+    validationStuckMs: int("BADR_VALIDATION_STUCK_MS", 90000),
+    secondPassPauseMs: int("BADR_SECOND_PASS_PAUSE_MS", 60000),
   },
 
   // ── PORTNET ───────────────────────────────────────────────────────────────

@@ -5,6 +5,32 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-25 — BADR human-like layer (HUMAN_BEHAVIOUR_SPEC + badr-sign-app-2 contract)
+
+**Need:** make the BADR parts of the app behave like a human operator (human mouse/keyboard, human timing, F5 BIG-IP ASM rules, rate caps, one BADR bot per PC) following the attached `HUMAN_BEHAVIOUR_SPEC.md` / `HUMAN_LIKE_PLAYWRIGHT_AUTOMATION_SPEC.md`, without changing how the existing BADR flows work.
+
+**Decision:** port the reference modules (badr-sign-app-2/server) to CommonJS in `src/badr/` and plug them into the existing flows through the BADR pacing proxy: every paced call now tries the CDP HumanLayer first and falls back to the native Playwright call when the layer cannot act (best-effort — flows unchanged). The existing `badrPacing` stays the single source of truth for rate caps (stricter than the reference app, shared across apps on the PC).
+
+**What changed:**
+- New: `src/badr/badrStealth.js` (CDP human mouse/keyboard/wheel/file chooser + anti-remnant script), `humanLayer.js` (install/attach/detach, clickHuman/fillHuman), `human.js` (humanPause/humanThink/humanType), `actionLog.js` (`logs/badr_actions_YYYY-MM-DD.csv` + F5 evidence dump), `rateLimit.js` (spec facade → journal), `badrF5.js` (F5 net hook/watcher, challenge + Request Rejected classification, one-reload recovery, fuse + `badr_block_state.json`, `assertNotBlocked`), `tabNav.js` (accept confirm → wait idle → human click → verify panel), `runLock.js` (`%LOCALAPPDATA%\MedAfrica\badr_bot.lock`, shared with the sign app).
+- `badrPacing.js`: `attachHuman`, human-first `_pacedCall`, CSV journal written before each paced action, think time before each item; `wrap()` still proxies when `BADR_PACING=off` but the human layer is attached.
+- `badrConnection.js`: Edge launch flags, 127.0.0.1 CDP probe/attach, install order (stealth → human layer → pacing wrap → F5 net hook → F5 watcher → dialog acceptor), login typed for real + outcome polling, Accueil via the Accueil button / one reload (no `goto(hab_index)`), F5 fuse/budgets, `recoverAfterF5`.
+- `badrDumNormalPartiel.js`: all tab clicks via `switchDeclarationTab` (plain click fallback), F5-aware `_guardStep` (abort step → recover to Accueil → BadrSessionError; hard stops persist the cooldown), `_waitBadrIdle` stops at once when F5 refused the awaited AJAX call.
+- `badrPreapurement.js`: Préapurement DS tab via `switchDeclarationTab` (plain click fallback).
+- `electron/main.js`: single-instance lock, BADR run lock acquired in `ensureBadrSession` (released on close), `assertNotBlocked` startup guard, F5 hard stops write the cooldown and stop the LTA with a clear message.
+- Config: new `human`, `f5`, `busy` sections (`src/config/config.js`); strictly additive defaults (human layer on, stealth on, typos off).
+- Tests: `test/badrHuman.test.js` (23 tests: human-first + fallback, CSV journal, human helpers, F5 errors/guard/cooldown, run lock, tab navigator, stealth, `_guardStep`); `npm test` 102/102.
+
+**Files changed:** `src/badr/*`, `src/config/config.js`, `electron/main.js`, `test/badrHuman.test.js`
+
+## 2026-12-25 — brahim: BADR back on (PortNet-only mode off by default)
+
+**Need:** BADR is back; the app must use BADR again (lot lookup, poids check, keepalive, finalization/scellés, partiel).
+
+**Decision:** `config.badr.offline` now defaults to **off**. The PortNet-only mode is kept as a switch: `BADR_OFFLINE=on` in `.env` (or default back to "on") pauses BADR again. No other code changed. LTAs already finished in PortNet-only mode stay `badr_done` + `badrManual` and are never re-finalized on BADR.
+
+**Files changed:** `src/config/config.js`
+
 ## 2026-12-21 — brahim: resume PortNet follow-up after a restart; ✓ kept; Réf DS in the email
 
 **Problem:** the PC was switched off while the app followed a sent LTA. After restart the card showed "Déjà envoyé" with a disabled "En cours…" button, all ✓ were unticked, and "Tout lancer" skipped it ("à confirmer (✓)") — the LTA was stuck.
@@ -22,7 +48,7 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 **Need:** BADR is down. The app must not go to BADR at all (no lot lookup, no poids check, no keepalive, no finalization). The operator fills the card (séquence manifeste, poids, nb colis, …), the app fills and sends PortNet, follows the status and emails when the LTA is accepted; the operator declares the scellés on BADR by hand. Nothing deleted — BADR logic is only skipped.
 
-**Switch:** `config.badr.offline` (`BADR_OFFLINE`, default **on** in brahim). Back to normal: `BADR_OFFLINE=off` in `.env` (or flip the default) — every BADR path is still there.
+**Switch:** `config.badr.offline` (`BADR_OFFLINE`, default **on** in brahim until 2026-12-25, now **off**). Back to normal: `BADR_OFFLINE=off` in `.env` (or flip the default) — every BADR path is still there.
 
 **When on (`electron/main.js`, all marked "BADR_OFFLINE"):**
 - `prepareLotAndWeightCheckImpl` → `prepareFromCardBadrOffline`: lotInfo built from the card (séquence + clé required, poids and nb colis required, no BADR check); the card's poids goes to PortNet.
