@@ -5,6 +5,12 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-26 — "LTA done" email: add the Lieu de chargement
+
+**Need:** the email sent when an LTA is handled must also carry the LTA's lieu from `acheminement.json` (e.g. "JEDDAH K/ABDUL A") — in the subject and in the content.
+
+**Done (`electron/main.js`):** `getLieuChargementForEmail` (card `lieuChargement` → `lotInfo.lieuChargement`, "" if unknown), added to the DS Combinée done mail (subject suffix + body line `Lieu de chargement : …`). Nothing added when empty.
+
 ## 2026-09-25 — Fix: real run hung after the early pré-contrôle (must go back to BADR Accueil)
 
 **Bug (from the 16EME log):** the early lot pré-contrôle worked ("lots complets"), but the real run's Step 1 then sat on "Opening Créer une déclaration…" forever. The pre-check left BADR inside its throw-away declaration; while a declaration is open BADR swaps the left menu (SAUVEGARDER / VALIDER / SUPPRIMER…), so DEDOUANEMENT → "Créer une déclaration" (`#_2001`) didn't exist.
