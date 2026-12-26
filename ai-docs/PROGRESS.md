@@ -5,6 +5,15 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-26 — "LTA done" emails: add the Lieu de chargement
+
+**Need:** the email sent when an LTA is handled (with the DS ref) must also carry the LTA's lieu from `acheminement.json` (e.g. "JEDDAH K/ABDUL A") — in the subject and in the content.
+
+**Done (`electron/main.js`):** `getLieuChargementForEmail` (card `lieuChargement` → `lotInfo.lieuChargement`, whitespace cleaned, "" if unknown). Added to both DS Combinée "done" mails:
+- finalize mail (with the DS PDF): subject `… - 0008972S - JEDDAH K/ABDUL A`, body line `Lieu de chargement : …`;
+- PortNet-only acceptance mail (BADR_OFFLINE): subject `… — Réf DS … — <lieu> — scellés à déclarer sur BADR`, same body line.
+Nothing is added when the lieu is empty. The field is `lieuChargement` (the card label is "Lieu de chargement"); the JSON has no separate "déchargement" field.
+
 ## 2026-12-26 — BADR finalize + lot lookup: the rest of the humanisation missed by e3cc64c (idle waits, Accueil recovery, popups, F5 guard)
 
 **Problem (user check on commit e3cc64c):** `e3cc64c` (16 files, 5040 insertions) did NOT touch `src/badr/badrDsCombineFinalize.js` nor `src/badr/badrLotLookup.js`; `db972bd` ("scelles f5") only added the popup pacing wrap + F5 guards to the finalize flow. Still missing after `db972bd`:
