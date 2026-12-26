@@ -600,3 +600,302 @@ test("flow guard: normal step returns its result", async () => {
   assert.equal(res, 42);
   assert.deepEqual(conn.calls, []);
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 26/12 incident fixes: resume guard (closed declaration), visible-only
+// autocomplete, Type DS waitFor, Step 5 Nouveau row-open skip
+// ─────────────────────────────────────────────────────────────────────────────
+
+function makeFlowDum(declarationClosed) {
+  const dum = Object.create(BADRDumNormalPartiel.prototype);
+  const calls = [];
+  dum.badrConn = null;
+  dum.page = { frameLocator: () => ({}), waitForTimeout: async () => {} };
+  dum.closedChecks = 0;
+  dum._declarationClosed = async () => {
+    dum.closedChecks++;
+    return declarationClosed;
+  };
+  dum._guardStep = async (label, fn) => fn();
+  dum._checkBadrError = async () => false;
+  dum._step1_openDeclaration = async () => calls.push("step1");
+  dum._step2_entete = async () => calls.push("step2");
+  dum._step3_transport = async () => calls.push("step3");
+  dum._step4_caution = async () => calls.push("step4");
+  dum._step5_preapurement = async () => {
+    calls.push("step5");
+    return { mismatch: false };
+  };
+  dum._sauvegarder = async () => {};
+  dum._step8_demandes = async () => calls.push("step6-demandes");
+  dum._step9_articles = async () => calls.push("step7-articles");
+  dum._step7_documents = async () => calls.push("step8-documents");
+  dum._step10_print = async () => ({
+    destPath: "/tmp/dum.pdf",
+    serie: "S",
+    cle: "K",
+  });
+  return { dum, calls };
+}
+
+function runFlow(dum, phase) {
+  const patches = [];
+  const ach = {
+    id: "5EME",
+    partiels: [{ ref: "72-74716574", serie: "1", cle: "F", lieu: "CASA" }],
+    automationState: { phase },
+  };
+  const updateState = (p) => patches.push(p.phase);
+  return dum.run(ach, {}, updateState).then(() => patches);
+}
+
+test("resume guard: mid-declaration phase while BADR is on Accueil → full restart from Step 1", async () => {
+  const { dum, calls } = makeFlowDum(true);
+  const patches = await runFlow(dum, "partiel_articles_saved");
+  assert.equal(dum.closedChecks, 1);
+  assert.deepEqual(calls, [
+    "step1",
+    "step2",
+    "step3",
+    "step4",
+    "step5",
+    "step6-demandes",
+    "step7-articles",
+    "step8-documents",
+  ]);
+  assert.deepEqual(patches, [
+    "partiel_lots_found",
+    "partiel_declaration_opened",
+    "partiel_entete_saved",
+    "partiel_transport_saved",
+    "partiel_caution_saved",
+    "partiel_preapurement_done",
+    "partiel_demandes_saved",
+    "partiel_articles_saved",
+    "partiel_documents_saved",
+    "partiel_pdf_saved",
+  ]);
+});
+
+test("resume guard: declaration still open → resumes at the saved phase without Step 1", async () => {
+  const { dum, calls } = makeFlowDum(false);
+  const patches = await runFlow(dum, "partiel_articles_saved");
+  assert.equal(dum.closedChecks, 1);
+  assert.deepEqual(calls, ["step8-documents"]);
+  assert.deepEqual(patches, ["partiel_documents_saved", "partiel_pdf_saved"]);
+});
+
+test("resume guard: printed / signed phases are never reset", async () => {
+  for (const phase of ["partiel_pdf_saved", "partiel_done"]) {
+    const { dum, calls } = makeFlowDum(true);
+    const patches = await runFlow(dum, phase);
+    assert.equal(dum.closedChecks, 0, phase);
+    assert.deepEqual(calls, [], phase);
+    assert.deepEqual(patches, [], phase);
+  }
+});
+
+function fakeBadrPage({
+  menu = true,
+  decl = false,
+  busy = false,
+  href,
+  htmlLen = 47000,
+} = {}) {
+  const pageHref =
+    href || "https://badr.douane.gov.ma:40444/badr/views/hab/hab_index.xhtml";
+  const mainFrame = {
+    evaluate: async (fn, arg) => {
+      if (arg === true) {
+        return {
+          href: pageHref,
+          hidden: false,
+          decl: false,
+          search: false,
+          busy: false,
+        };
+      }
+      return {
+        href: pageHref,
+        title: "",
+        body: "",
+        html_len: htmlLen,
+        menu,
+        pwd: !menu && !href,
+        sess: false,
+        f5: 0,
+        net: 0,
+        inflight: 0,
+        jq: 0,
+        err: [],
+        res: [],
+        xhr: [],
+      };
+    },
+  };
+  const contentFrame = {
+    evaluate: async () => ({
+      href: "https://badr.douane.gov.ma:40444/badr/views/menu.xhtml?codeFonctionnalite=cf0",
+      hidden: false,
+      decl,
+      search: false,
+      busy,
+    }),
+  };
+  return { mainFrame: () => mainFrame, frames: () => [mainFrame, contentFrame] };
+}
+
+test("_declarationClosed: true only on Accueil (home shell + clear iframe + idle)", async () => {
+  const mk = (page) => {
+    const d = Object.create(BADRDumNormalPartiel.prototype);
+    d.page = page;
+    return d;
+  };
+  assert.equal(await mk(fakeBadrPage())._declarationClosed(), true);
+  assert.equal(await mk(fakeBadrPage({ decl: true }))._declarationClosed(), false);
+  assert.equal(await mk(fakeBadrPage({ busy: true }))._declarationClosed(), false);
+  assert.equal(
+    await mk(
+      fakeBadrPage({
+        menu: false,
+        href: "https://badr.douane.gov.ma:40444/badr/Login",
+        htmlLen: 3000,
+      }),
+    )._declarationClosed(),
+    false,
+  );
+  const broken = {
+    mainFrame: () => {
+      throw new Error("boom");
+    },
+  };
+  assert.equal(await mk(broken)._declarationClosed(), false);
+});
+
+function fakeTypeDsIframe(visibleOnWait) {
+  const calls = [];
+  let waits = 0;
+  const trigger = {
+    waitFor: async (opts) => {
+      waits++;
+      calls.push(["wait", opts.state, opts.timeout]);
+      if (!visibleOnWait(waits)) throw new Error("Timeout exceeded");
+    },
+    click: async () => calls.push(["trigger.click"]),
+  };
+  const item = {
+    first: () => ({
+      waitFor: async () => calls.push(["item.waitFor"]),
+      click: async () => calls.push(["item.click"]),
+    }),
+  };
+  const container = {
+    locator: () => ({ first: () => trigger }),
+    textContent: async () => "DS(01)",
+  };
+  const iframe = {
+    locator: (sel) =>
+      sel.includes("typeDsId") ? { first: () => container } : item,
+  };
+  return { iframe, calls };
+}
+
+test("_selectTypeDs: waits with waitFor (8 s then 4 s), never isVisible", async () => {
+  const dum = Object.create(BADRDumNormalPartiel.prototype);
+  dum.page = { waitForTimeout: async () => {} };
+  const { iframe, calls } = fakeTypeDsIframe((n) => n >= 2);
+  const ok = await dum._selectTypeDs(iframe, "DS(01)");
+  assert.equal(ok, true);
+  assert.deepEqual(calls[0], ["wait", "visible", 8000]);
+  assert.deepEqual(calls[1], ["wait", "visible", 4000]);
+  assert.equal(calls.filter((c) => c[0] === "trigger.click").length, 1);
+  assert.deepEqual(calls[calls.length - 1], ["item.click"]);
+});
+
+test("_selectTypeDs: trigger never visible → 3 bounded waits, returns false", async () => {
+  const dum = Object.create(BADRDumNormalPartiel.prototype);
+  dum.page = { waitForTimeout: async () => {} };
+  const { iframe, calls } = fakeTypeDsIframe(() => false);
+  const ok = await dum._selectTypeDs(iframe, "DS(01)");
+  assert.equal(ok, false);
+  assert.deepEqual(calls, [
+    ["wait", "visible", 8000],
+    ["wait", "visible", 4000],
+    ["wait", "visible", 4000],
+  ]);
+});
+
+function fakeNouveauIframe({ rowOpen, onClick }) {
+  let visible = rowOpen;
+  const calls = [];
+  const iframe = {
+    locator: (sel) =>
+      sel.includes("typeDsId")
+        ? { first: () => ({ isVisible: async () => visible }) }
+        : {
+            first: () => ({
+              click: async (opts) => {
+                calls.push(["click", opts && opts.timeout]);
+                await onClick(() => {
+                  visible = true;
+                });
+              },
+            }),
+          },
+  };
+  return { iframe, calls };
+}
+
+test("_clickNouveauIfClosed: row already open (Type DS visible) → no click", async () => {
+  const dum = Object.create(BADRDumNormalPartiel.prototype);
+  const pageCalls = [];
+  dum.page = { waitForTimeout: async () => pageCalls.push("wait") };
+  const { iframe, calls } = fakeNouveauIframe({
+    rowOpen: true,
+    onClick: async () => {},
+  });
+  assert.equal(await dum._clickNouveauIfClosed(iframe), "open");
+  assert.deepEqual(calls, []);
+  assert.deepEqual(pageCalls, []);
+});
+
+test("_clickNouveauIfClosed: row closed → click bounded to 20 s", async () => {
+  const dum = Object.create(BADRDumNormalPartiel.prototype);
+  const pageCalls = [];
+  dum.page = { waitForTimeout: async () => pageCalls.push("wait") };
+  const { iframe, calls } = fakeNouveauIframe({
+    rowOpen: false,
+    onClick: async (setOpen) => setOpen(),
+  });
+  assert.equal(await dum._clickNouveauIfClosed(iframe), "clicked");
+  assert.deepEqual(calls, [["click", 20000]]);
+  assert.deepEqual(pageCalls, ["wait"]);
+});
+
+test("_clickNouveauIfClosed: click times out but the row opened anyway → tolerated", async () => {
+  const dum = Object.create(BADRDumNormalPartiel.prototype);
+  dum.page = { waitForTimeout: async () => {} };
+  const { iframe } = fakeNouveauIframe({
+    rowOpen: false,
+    onClick: async (setOpen) => {
+      setOpen();
+      throw new Error("locator.click: Timeout 20000ms exceeded");
+    },
+  });
+  assert.equal(await dum._clickNouveauIfClosed(iframe), "clicked");
+});
+
+test("_clickNouveauIfClosed: click times out and the row is still closed → rethrown", async () => {
+  const dum = Object.create(BADRDumNormalPartiel.prototype);
+  dum.page = { waitForTimeout: async () => {} };
+  const { iframe } = fakeNouveauIframe({
+    rowOpen: false,
+    onClick: async () => {
+      throw new Error("locator.click: Timeout 20000ms exceeded");
+    },
+  });
+  await assert.rejects(
+    dum._clickNouveauIfClosed(iframe),
+    /Timeout 20000ms exceeded/,
+  );
+});

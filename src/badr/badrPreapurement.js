@@ -104,11 +104,14 @@ class BADRPreapurement {
     const bureauInput = inputs.nth(0);
     await bureauInput.click();
     await bureauInput.pressSequentially(config.badr.bureauCode, { delay: 80 });
-    await iframe
+    // Hidden autocomplete panels from other inputs stay in the DOM — only
+    // match visible items (26/12: 24 × hidden li[data-item-label="…-FRET(301)"]).
+    const bureauItem = iframe
       .locator("li.ui-autocomplete-item")
-      .first()
-      .waitFor({ state: "visible", timeout: 10000 });
-    await iframe.locator("li.ui-autocomplete-item").first().click();
+      .filter({ visible: true })
+      .first();
+    await bureauItem.waitFor({ state: "visible", timeout: 10000 });
+    await bureauItem.click();
     await iframe.locator("body").click(); // dismiss
     await this.page.waitForTimeout(300);
 
@@ -116,11 +119,12 @@ class BADRPreapurement {
     const regimeInput = inputs.nth(1);
     await regimeInput.click();
     await regimeInput.pressSequentially("010", { delay: 80 });
-    await iframe
+    const regimeItem = iframe
       .locator("li.ui-autocomplete-item")
-      .first()
-      .waitFor({ state: "visible", timeout: 10000 });
-    await iframe.locator("li.ui-autocomplete-item").first().click();
+      .filter({ visible: true })
+      .first();
+    await regimeItem.waitFor({ state: "visible", timeout: 10000 });
+    await regimeItem.click();
     await this.page.waitForTimeout(300);
 
     // Radio: formulaire vierge (usually already selected by default)
@@ -353,8 +357,12 @@ class BADRPreapurement {
         .locator("div#mainTab\\:form3\\:typeDsId")
         .first();
       const trigger = container.locator(".ui-selectonemenu-trigger").first();
+      // isVisible() ignores its timeout and answers at once — the Type DS
+      // panel is still re-rendering right after "Nouveau", so wait for the
+      // trigger instead of burning all 3 attempts in <2 s (26/12 log).
       const visible = await trigger
-        .isVisible({ timeout: 3000 })
+        .waitFor({ state: "visible", timeout: attempt === 1 ? 8000 : 4000 })
+        .then(() => true)
         .catch(() => false);
       if (!visible) {
         log.warn(`Type DS trigger non visible (tentative ${attempt}/3)`);
@@ -393,7 +401,12 @@ class BADRPreapurement {
     const want = String(value ?? "").trim();
     for (let attempt = 1; attempt <= 3; attempt++) {
       const el = iframe.locator(selector).first();
-      const visible = await el.isVisible({ timeout: 3000 }).catch(() => false);
+      // isVisible({timeout}) does not wait (Playwright ignores the timeout):
+      // waitFor actually gives slow BADR panels time to render the field.
+      const visible = await el
+        .waitFor({ state: "visible", timeout: 3000 })
+        .then(() => true)
+        .catch(() => false);
       if (!visible) {
         log.warn(`Champ "${label}" non visible (tentative ${attempt}/3)`);
         await this.page.waitForTimeout(500);

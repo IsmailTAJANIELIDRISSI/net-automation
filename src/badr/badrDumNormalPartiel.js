@@ -18,7 +18,7 @@ const os = require("os");
 const { createLogger } = require("../utils/logger");
 const pacing = require("./badrPacing");
 const { switchDeclarationTab } = require("./tabNav");
-const { BadrF5Error, isF5Error } = require("./badrF5");
+const { BadrF5Error, isF5Error, screenInfo } = require("./badrF5");
 const { fetchMADRate, roundBADR } = require("../utils/exchangeRate");
 const {
   compressPdfForAnnex,
@@ -55,6 +55,24 @@ function sanitizeFilename(name) {
     .replace(/_+/g, "_");
 }
 
+// Phases where a BADR declaration is open / was being filled — resumable
+// ONLY while that declaration is still open in BADR. After an F5 recovery or
+// a session error BADR is back on Accueil (declaration closed), so resuming
+// them failed with "tab 'Documents' not found" / #mainTab:form7 timeout
+// (26/12 runs) — the flow must restart from a new declaration instead.
+// partiel_pdf_saved / partiel_done are excluded: printed/signed declarations
+// must never be reopened automatically.
+const MID_DECLARATION_PHASES = [
+  "partiel_declaration_opened",
+  "partiel_entete_saved",
+  "partiel_transport_saved",
+  "partiel_caution_saved",
+  "partiel_preapurement_done",
+  "partiel_demandes_saved",
+  "partiel_articles_saved",
+  "partiel_documents_saved",
+];
+
 class BADRDumNormalPartiel {
   /**
    * @param {import('playwright').Page} page - BADR main page (already logged in)
@@ -85,14 +103,39 @@ class BADRDumNormalPartiel {
     this.badrConn = badrConn || this.badrConn || null;
     const iframe = this.page.frameLocator("#iframeMenu");
     const phase = ach.automationState?.phase || "";
-    const freshStart =
+    let freshStart =
       !phase ||
       phase === "partiel_lots_found" ||
       phase === "partiel_waiting_lots";
-    const reused =
+    let reused =
       freshStart && opts.precheck && !opts.precheck.mismatch
         ? opts.precheck
         : null;
+
+    // Resume guard: a mid-declaration phase is only resumable while that
+    // declaration is still open in BADR. After an F5 recovery / session error
+    // BADR sits on Accueil with no declaration open — restart cleanly from a
+    // new declaration instead of resuming a phase that no longer exists.
+    if (
+      !freshStart &&
+      MID_DECLARATION_PHASES.includes(phase) &&
+      (await this._declarationClosed())
+    ) {
+      log.warn(
+        `Reprise à la phase "${phase}" impossible — la déclaration n'est plus ouverte dans BADR (Accueil) — nouvelle déclaration depuis le début`,
+        { phase },
+      );
+      updateState({ phase: "partiel_lots_found" });
+      ach = {
+        ...ach,
+        automationState: {
+          ...(ach.automationState || {}),
+          phase: "partiel_lots_found",
+        },
+      };
+      freshStart = true;
+      reused = null;
+    }
 
     log.info("Starting DUM Normale Partiel", {
       id: ach.id,
@@ -539,6 +582,23 @@ class BADRDumNormalPartiel {
     return currentIdx >= targetIdx && targetIdx >= 0;
   }
 
+  /**
+   * True when BADR sits on the Accueil screen with NO declaration open.
+   * screenInfo() reads the shell state and every content iframe; "onAccueil"
+   * is the app's own definition (shell home AND content iframe clear — no
+   * #quitter / SIGNER, no search form, no BlockUI veil). Any failure → false
+   * (never reset the resume phase on uncertainty).
+   */
+  async _declarationClosed() {
+    try {
+      const raw = pacing.unwrap(this.page);
+      const si = await screenInfo(raw);
+      return !!(si && si.shell === "home" && si.onAccueil && !si.decl);
+    } catch {
+      return false;
+    }
+  }
+
   // ── STEP 1 — Open Create Declaration ────────────────────────────────────
 
   async _step1_openDeclaration(iframe, badrConn) {
@@ -591,11 +651,14 @@ class BADRDumNormalPartiel {
     const bureauInput = inputs.nth(0);
     await bureauInput.click();
     await bureauInput.pressSequentially("301", { delay: 80 });
-    await iframe
+    // Hidden autocomplete panels from other inputs stay in the DOM — only
+    // match visible items (26/12: 24 × hidden li[data-item-label="…-FRET(301)"]).
+    const bureauItem = iframe
       .locator("li.ui-autocomplete-item")
-      .first()
-      .waitFor({ state: "visible", timeout: 10000 });
-    await iframe.locator("li.ui-autocomplete-item").first().click();
+      .filter({ visible: true })
+      .first();
+    await bureauItem.waitFor({ state: "visible", timeout: 10000 });
+    await bureauItem.click();
     await iframe.locator("body").click(); // dismiss dropdown
     await page.waitForTimeout(300);
 
@@ -603,11 +666,12 @@ class BADRDumNormalPartiel {
     const regimeInput = inputs.nth(1);
     await regimeInput.click();
     await regimeInput.pressSequentially("085", { delay: 80 });
-    await iframe
+    const regimeItem = iframe
       .locator("li.ui-autocomplete-item")
-      .first()
-      .waitFor({ state: "visible", timeout: 10000 });
-    await iframe.locator("li.ui-autocomplete-item").first().click();
+      .filter({ visible: true })
+      .first();
+    await regimeItem.waitFor({ state: "visible", timeout: 10000 });
+    await regimeItem.click();
     await page.waitForTimeout(300);
 
     // Catégorie = Normale (first selectonemenu trigger on the form)
@@ -841,14 +905,13 @@ class BADRDumNormalPartiel {
           );
         }
 
-        // Click Nouveau
-        const nouveauBtn = iframe
-          .locator(
-            "button[name*='btnNouveauPreap'], button[id*='btnNouveauPreap']",
-          )
-          .first();
-        await nouveauBtn.click();
-        await this.page.waitForTimeout(500);
+        // Click Nouveau — unless the lot row is still open from the previous
+        // attempt (see _clickNouveauIfClosed).
+        if ((await this._clickNouveauIfClosed(iframe)) === "open") {
+          log.info(
+            "Step 5 — ligne du lot déjà ouverte (Type DS visible) — pas de clic sur Nouveau",
+          );
+        }
 
         // Type DS = DS(01) — BADR rejects the lot with "E13532: Type DS:
         // Information obligatoire" if this doesn't stick, so verify it.
@@ -914,6 +977,7 @@ class BADRDumNormalPartiel {
           // label contains p.lieu (avoids selecting a wrong airport code).
           const lieuItem = iframe
             .locator("li.ui-autocomplete-item")
+            .filter({ visible: true })
             .filter({ hasText: p.lieu });
           const lieuAppeared = await lieuItem
             .first()
@@ -2038,6 +2102,35 @@ class BADRDumNormalPartiel {
   }
 
   /**
+   * Clicks "Nouveau" to open a fresh lot row in Préapurement DS — unless the
+   * row is already open (Type DS trigger visible = edit mode), because
+   * clicking Nouveau then waits on a hidden button until the 120 s timeout
+   * (seen 26/12: "Lot 1: nouvelle tentative 2/3" → click timeout). The click
+   * is bounded to 20 s and tolerated when the row opened anyway.
+   * @returns {Promise<"open"|"clicked">}
+   */
+  async _clickNouveauIfClosed(iframe) {
+    const typeDsTrigger = iframe
+      .locator("[id*='typeDsId'] .ui-selectonemenu-trigger")
+      .first();
+    if (await typeDsTrigger.isVisible().catch(() => false)) return "open";
+    const nouveauBtn = iframe
+      .locator(
+        "button[name*='btnNouveauPreap'], button[id*='btnNouveauPreap']",
+      )
+      .first();
+    await nouveauBtn.click({ timeout: 20000 }).catch(async (err) => {
+      const opened = await typeDsTrigger.isVisible().catch(() => false);
+      if (!opened) throw err;
+      log.warn(
+        "Step 5 — clic Nouveau en échec mais la ligne du lot est ouverte — on continue",
+      );
+    });
+    await this.page.waitForTimeout(500);
+    return "clicked";
+  }
+
+  /**
    * Selects a PrimeFaces selectonemenu option (e.g. Type DS = "DS(01)") and
    * verifies the label actually shows it afterwards — the trigger can be
    * unclickable or the dropdown item can fail to register a click while
@@ -2049,8 +2142,12 @@ class BADRDumNormalPartiel {
     for (let attempt = 1; attempt <= 3; attempt++) {
       const container = iframe.locator("[id*='typeDsId']").first();
       const trigger = container.locator(".ui-selectonemenu-trigger").first();
+      // isVisible() ignores its timeout and answers at once — the Type DS
+      // panel is still re-rendering right after "Nouveau", so wait for the
+      // trigger instead of burning all 3 attempts in <2 s (26/12 log).
       const visible = await trigger
-        .isVisible({ timeout: 3000 })
+        .waitFor({ state: "visible", timeout: attempt === 1 ? 8000 : 4000 })
+        .then(() => true)
         .catch(() => false);
       if (!visible) {
         log.warn(`Step 5 — Type DS trigger non visible (tentative ${attempt}/3)`);
@@ -2095,7 +2192,12 @@ class BADRDumNormalPartiel {
     const want = String(value ?? "").trim();
     for (let attempt = 1; attempt <= 3; attempt++) {
       const el = iframe.locator(selector).first();
-      const visible = await el.isVisible({ timeout: 3000 }).catch(() => false);
+      // isVisible({timeout}) does not wait (Playwright ignores the timeout):
+      // waitFor actually gives slow BADR panels time to render the field.
+      const visible = await el
+        .waitFor({ state: "visible", timeout: 3000 })
+        .then(() => true)
+        .catch(() => false);
       if (!visible) {
         log.warn(`Step 5 — champ "${label}" non visible (tentative ${attempt}/3)`);
         await this.page.waitForTimeout(500);

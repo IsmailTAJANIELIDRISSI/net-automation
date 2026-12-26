@@ -5,6 +5,25 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-26 — BADR run log 26/12: F5 mid-documents → broken resume, Type DS fast-fail, hidden autocomplete items
+
+**Problem (logs/automation-2026-12-26.log, LTA 5EME 13504817-13504818):**
+- 03:19 precheck: `li.ui-autocomplete-item.first()` resolved 24× to a HIDDEN item from another input's panel → 10 s timeout → precheck lost.
+- 03:23 Step 5: `Type DS trigger non visible` ×3 in <2 s (`isVisible({timeout})` does NOT wait in Playwright) → retry 2/3 clicked "Nouveau" on a hidden button → 120 s click timeout → Partiel flow failed.
+- 03:36 F5 challenge on the FACTURE upload XHR → recovery to Accueil (correct). Retry resumed at `partiel_articles_saved` and ran the Documents step on the CLOSED declaration → `tab 'Documents' not found` ×3 → `#mainTab:form7` timeout → flow failed.
+- 03:49 the app was closed mid Step 8 (Articles) — no error in the log (not a code fault).
+
+**Decision / fixes:**
+- `badrDumNormalPartiel.js`:
+  - Resume guard in `run()`: mid-declaration phases (`MID_DECLARATION_PHASES`) are resumable only while the declaration is still open; `_declarationClosed()` uses `screenInfo()` (shell home + onAccueil, no BlockUI) → resets the phase to `partiel_lots_found` and restarts from Step 1 (`partiel_pdf_saved` / `partiel_done` are never reset).
+  - Autocomplete (bureau/régime + lieu de chargement): `filter({ visible: true })` so hidden panels are ignored (same fix in `badrPreapurement.js`).
+  - `_selectTypeDs`: `trigger.waitFor({ state: "visible", timeout: 8000 | 4000 })` instead of the no-op `isVisible({ timeout })` (+ same fix in `badrPreapurement.js`).
+  - Step 5 "Nouveau": new `_clickNouveauIfClosed()` — skips the click when the lot row is already open (Type DS trigger visible), click bounded to 20 s and tolerated when the row opened anyway.
+  - `_fillAndVerify`: `el.waitFor({ state: "visible", timeout: 3000 })` instead of the no-op `isVisible({ timeout })` (+ same fix in `badrPreapurement.js`).
+- Tests: `test/badrHuman.test.js` +10 (resume guard, `_declarationClosed`, `_selectTypeDs`, `_clickNouveauIfClosed`); `npm test` 113/113.
+
+**Files changed:** `src/badr/badrDumNormalPartiel.js`, `src/badr/badrPreapurement.js`, `test/badrHuman.test.js`
+
 ## 2026-12-25 — BADR human-like layer (HUMAN_BEHAVIOUR_SPEC + badr-sign-app-2 contract)
 
 **Need:** make the BADR parts of the app behave like a human operator (human mouse/keyboard, human timing, F5 BIG-IP ASM rules, rate caps, one BADR bot per PC) following the attached `HUMAN_BEHAVIOUR_SPEC.md` / `HUMAN_LIKE_PLAYWRIGHT_AUTOMATION_SPEC.md`, without changing how the existing BADR flows work.
