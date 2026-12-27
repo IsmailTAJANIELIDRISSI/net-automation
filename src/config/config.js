@@ -68,7 +68,9 @@ const config = {
     keyMs: msRange("BADR_KEY_MS", 60, 220), // per typed key
     waitJitter: msRange("BADR_WAIT_JITTER", 0.9, 1.4, parseFloat), // × existing waits
     maxActionsPerMin: int("BADR_MAX_ACTIONS_PER_MIN", 15),
-    maxItemsPerHour: int("BADR_MAX_ITEMS_PER_HOUR", 12),
+    // 0 = no cap on LTAs processed per hour (user decision 27/12): unlimited.
+    // Set BADR_MAX_ITEMS_PER_HOUR=<n> to put an hourly LTA cap back.
+    maxItemsPerHour: int("BADR_MAX_ITEMS_PER_HOUR", 0),
     keepAliveMs: msRange("BADR_KEEPALIVE_MS", 420000, 660000), // 7–11 min idle
     retryBackoffMs: (process.env.BADR_RETRY_BACKOFF_MS || "30000,120000,300000")
       .split(",")
@@ -96,8 +98,8 @@ const config = {
   // input and installs the anti-remnant script on every document.
   // NOTE: rate caps, think pauses and item spacing are NOT here — they stay in
   // `badrPacing` above (stricter than the reference app and shared across the
-  // apps on this PC: 15 actions/min, 12 items/h, 1–2.5 s think, 4–8 s long
-  // pause every 10–15 actions, 8–20 s between items).
+  // apps on this PC: 15 actions/min, no LTA/hour cap, 1–2.5 s think, 4–8 s
+  // long pause every 10–15 actions, 8–20 s between items).
   human: {
     enabled:
       String(process.env.HUMAN_TIMING ?? "true").trim().toLowerCase() !== "false",

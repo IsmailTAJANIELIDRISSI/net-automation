@@ -12,8 +12,8 @@
  *     (pressSequentially) gets a random 60–220 ms per key;
  *   - every fixed waitForTimeout(ms) gets a random factor (no fixed sleeps);
  *   - global cap of N page actions per minute (shared by every app on the PC);
- *   - one LTA ("item") at a time across apps, a pause between two items and a
- *     cap of items per hour (runItem);
+ *   - one LTA ("item") at a time across apps, a pause between two items and an
+ *     optional cap of items per hour, disabled by default (runItem);
  *   - login guard: pause before a re-login, a re-login after a session expiry
  *     at most once per 10 min, at most 3 logins per 15 min;
  *   - circuit breaker: on signs of blocking (connection reset/refused,
@@ -497,26 +497,31 @@ class BADRPacing extends EventEmitter {
       // Human "think time" before the item (HUMAN_BEHAVIOUR_SPEC.md R9):
       // 1.5–6 s, 1/6 chance of +2–5 s — then the pause after the previous item.
       await this._humanThinkPause(label);
-      // Pause after the previous item, then the per-hour cap.
+      // Pause after the previous item, then the per-hour cap. maxItemsPerHour
+      // 0 (default) = unlimited: no cap on LTAs per hour (user decision
+      // 27/12) — the per-minute action cap, think pauses and the between-items
+      // pause still apply.
       const lastEnd = this._readState().lastItemEndAt || 0;
       if (this.now() - lastEnd < 5 * 60000) {
         await this._pause("between-items", this.betweenItemsMs(), label);
       }
-      for (;;) {
-        const wait = await this._withState((st) => {
-          const now = this.now();
-          st.items = (st.items || []).filter((t) => now - t < 3600000);
-          if (st.items.length < this.cfg.maxItemsPerHour) {
-            st.items.push(now);
-            return 0;
-          }
-          return st.items[0] + 3600000 - now + this._ms("limit", [1000, 5000]);
-        });
-        if (wait <= 0) break;
-        log.warn(
-          `Plafond ${this.cfg.maxItemsPerHour} LTA/heure sur BADR atteint — "${label}" attend ${Math.ceil(wait / 60000)} min`,
-        );
-        await this._pause("items-per-hour", wait, label);
+      if (Number(this.cfg.maxItemsPerHour) > 0) {
+        for (;;) {
+          const wait = await this._withState((st) => {
+            const now = this.now();
+            st.items = (st.items || []).filter((t) => now - t < 3600000);
+            if (st.items.length < this.cfg.maxItemsPerHour) {
+              st.items.push(now);
+              return 0;
+            }
+            return st.items[0] + 3600000 - now + this._ms("limit", [1000, 5000]);
+          });
+          if (wait <= 0) break;
+          log.warn(
+            `Plafond ${this.cfg.maxItemsPerHour} LTA/heure sur BADR atteint — "${label}" attend ${Math.ceil(wait / 60000)} min`,
+          );
+          await this._pause("items-per-hour", wait, label);
+        }
       }
       this.assertNotPaused();
       this._logLine("ITEM", "start", label);

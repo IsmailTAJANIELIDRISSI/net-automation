@@ -13,7 +13,7 @@
 //   100–250 ms think before click       thinkMs 1000–2500 ms before click
 //   3–6 s long pause every 40–60 acts   longPauseMs 4000–8000 every 10–15 acts
 //   2–4 s between DUMs                  betweenItemsMs 8000–20000 between items
-//   30 DUMs / rolling hour              maxItemsPerHour 12 (global shared)
+//   30 DUMs / rolling hour              maxItemsPerHour 0 = unlimited (global shared)
 //   think 1.5–6 s (+2–5 s 1/6)          same (config.human.minThinkMs/maxThinkMs,
 //                                       applied by badrPacing._runItemNow)
 //

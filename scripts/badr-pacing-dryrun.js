@@ -101,7 +101,7 @@ async function main() {
   console.log(
     `Réglages : réflexion ${config.badrPacing.thinkMs.join("–")} ms, pause longue ${config.badrPacing.longPauseMs.join("–")} ms ` +
       `tous les ${config.badrPacing.longPauseEvery.join("–")} actions, ${config.badrPacing.maxActionsPerMin} actions/min max, ` +
-      `${config.badrPacing.itemPauseMs.join("–")} ms entre 2 LTA, ${config.badrPacing.maxItemsPerHour} LTA/h max\n`,
+      `${config.badrPacing.itemPauseMs.join("–")} ms entre 2 LTA, ${config.badrPacing.maxItemsPerHour > 0 ? `${config.badrPacing.maxItemsPerHour} LTA/h max` : "aucun plafond LTA/h (illimité)"}\n`,
   );
   let actions = 0;
   for (const [ltaName, kind] of plan) {

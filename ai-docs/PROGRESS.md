@@ -5,6 +5,20 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-27 — BADR pacing: LTA/hour cap removed (unlimited)
+
+**Problem (user):** 12:39 log `WARN [BADRPacing] Plafond 12 LTA/heure sur BADR atteint — "5EME … (finalisation DS)" attend 5 min` — the user does not want any hourly LTA cap on BADR ("i want it unlimited").
+
+**Decision / fix:**
+- `src/config/config.js`: `badrPacing.maxItemsPerHour` default 12 → **0 = unlimited** (`BADR_MAX_ITEMS_PER_HOUR` env still honoured: any value > 0 puts a cap back).
+- `src/badr/badrPacing.js` `_runItemNow`: the per-hour item window (`st.items`, `items-per-hour` pause + "Plafond … LTA/heure" warning) only runs when `maxItemsPerHour > 0`. With 0 it is skipped entirely and `state.items` is no longer written. Everything else stays unchanged: 15 actions/min cap, 1–2.5 s think before each action (+1/6 chance of a long pause), human think 1.5–6 s per item, 8–20 s between two items, login guard, 45 min block cooldown, F5 fuse.
+- `.env.example` comment, `scripts/badr-pacing-dryrun.js` output ("aucun plafond LTA/h (illimité)"), `src/badr/rateLimit.js` comment aligned.
+- Tests (`test/badrPacing.test.js`): +2 — 25 items with `maxItemsPerHour: 0` → no `items-per-hour` pause, `state.items` empty, think + between-items pauses still applied; default config value is 0.
+
+**Note:** the between-items pause (8–20 s) and human think (1.5–6 s) per LTA remain, so LTAs are still spaced — only the hard 12/h window is gone.
+
+**Files changed:** `src/config/config.js`, `src/badr/badrPacing.js`, `src/badr/rateLimit.js`, `scripts/badr-pacing-dryrun.js`, `.env.example`, `test/badrPacing.test.js`, `ai-docs/PROGRESS.md`
+
 ## 2026-12-27 — BADR Préapurement DS: Type DS never selected + 120 s hang on retry
 
 **Problem (user log + DOM of `mainTab:form3:typeDsId`):** every lot logged `Préapurement DS form opened` then 3× `WARN Liste Type DS non ouverte` → `Nouvelle tentative 2/3 (Type DS non sélectionné)` → `ERROR … waiting for locator('#iframeMenu').contentFrame().locator('button[name*="btnNouveauPreap"]') to be visible (120000ms)`. Causes found in `badrPreapurement.js`:
