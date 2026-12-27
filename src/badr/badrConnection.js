@@ -1047,6 +1047,22 @@ class BADRConnection {
         await this.page.waitForTimeout(400).catch(() => {});
         info = await screenInfo(raw);
       }
+      if (info.shell === "unknown") {
+        // A keepalive reload that timed out (slow BADR: no domcontentloaded in
+        // 30 s — 27/12 16:25 "BADR keepalive reload failed … trying
+        // navigateToAccueil" → "état stabilisé {shell:unknown}") is still
+        // navigating: let the document finish loading and give the shell a
+        // last chance to classify before declaring the state lost.
+        if (typeof raw.waitForLoadState === "function") {
+          await raw
+            .waitForLoadState("domcontentloaded", { timeout: 20000 })
+            .catch(() => {});
+        }
+        for (let i = 0; i < 8 && info.shell === "unknown"; i++) {
+          await this.page.waitForTimeout(500).catch(() => {});
+          info = await screenInfo(raw);
+        }
+      }
       log.info("Accueil demandé — état stabilisé", {
         shell: info.shell,
         waitedMs: Date.now() - t0,

@@ -1374,8 +1374,34 @@ async function prepareLotAndWeightCheckImpl(acheminement) {
       "BADR",
       "Restarting with MISE EN DOUANE for preapurement check…",
     );
-    const preap = new BADRPreapurement(badrConn.page);
-    const poidsInfo = await preap.getPoidsBrut(lotInfo, resolvedRef);
+    // The préapurement flow is F5-guarded: an F5 challenge/refusal on any of its
+    // XHRs (27/12 16:44: 'Please enable JavaScript' on lieuChargCmb_INPUT /
+    // btnRefPreapOk) returns to Accueil (fresh TSPD cookie) then throws
+    // BadrSessionError — restart the flow on the recovered session (same retry
+    // policy as the DUM partiel loop: ≈30 s, then ≈2 min).
+    const { BadrSessionError: PreapSessionError } = BADRPreapurement;
+    const MAX_PREAP_RETRIES = 3;
+    let poidsInfo = null;
+    for (let attempt = 1; attempt <= MAX_PREAP_RETRIES; attempt++) {
+      const preap = new BADRPreapurement(badrConn.page, badrConn);
+      try {
+        if (typeof badrConn.throwIfFuse === "function") badrConn.throwIfFuse();
+        poidsInfo = await preap.getPoidsBrut(lotInfo, resolvedRef);
+        break;
+      } catch (err) {
+        if (err instanceof PreapSessionError && attempt < MAX_PREAP_RETRIES) {
+          const wait = badrPacing.backoffMs(attempt); // ≈30 s, then ≈2 min
+          sendLog(
+            "warn",
+            "BADR",
+            `F5 a refusé une requête pendant le préapurement — retour à l'Accueil effectué, tentative ${attempt + 1}/${MAX_PREAP_RETRIES} dans ${Math.round(wait / 1000)} s…`,
+          );
+          await badrPacing.sleep(wait);
+          continue;
+        }
+        throw err;
+      }
+    }
 
     const poidsBadr = parseFloat(String(poidsInfo.poidsBrut).replace(",", "."));
     const poidsUser = parseFloat(String(poidMerged).replace(",", "."));
@@ -1593,6 +1619,23 @@ async function prepareLotAndWeightCheckImpl(acheminement) {
       },
     };
   } catch (err) {
+    // F5 hard stop (fuse / sticky exhausted / reconnect budget spent / IP block
+    // / refused login): stop with a clear message instead of a generic error
+    // (cooldown only when blockCooldownMin > 0).
+    if (
+      isF5Error(err) &&
+      ["fuse", "sticky", "session", "ipblock", "login"].includes(err.kind)
+    ) {
+      await noteF5HardStop(err);
+      updateAutomationState(folderPath, { phase: "error", error: err.message });
+      sendLog(
+        "error",
+        "BADR",
+        `prepareLotAndWeightCheck failed for "${id}": ${err.message}`,
+      );
+      sendProgress(id, "error", { error: err.message });
+      return { success: false, f5Stopped: true, error: err.message };
+    }
     sendLog(
       "error",
       "BADR",

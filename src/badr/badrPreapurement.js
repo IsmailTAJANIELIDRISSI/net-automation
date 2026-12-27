@@ -13,14 +13,38 @@
 const config = require("../config/config");
 const { createLogger } = require("../utils/logger");
 const { switchDeclarationTab } = require("./tabNav");
+const { isF5Error } = require("./badrF5");
 
 const log = createLogger("BADRPreapurement");
 
 const TIMEOUT = config.timeout;
 
+// ── BADR session-error sentinel (same contract as badrDumNormalPartiel) ──────
+// Thrown when F5 refused/challenged a request of the flow after the Accueil
+// recovery ran — the caller restarts the flow on the recovered session.
+class BadrSessionError extends Error {
+  constructor(msg) {
+    super(msg);
+    this.name = "BadrSessionError";
+  }
+}
+
+/** Hard-stop F5 kinds: the whole run must stop (cooldown persisted). */
+const HARD_STOP_F5_KINDS = ["fuse", "sticky", "session", "ipblock", "login"];
+const isHardStopF5 = (err) =>
+  isF5Error(err) && HARD_STOP_F5_KINDS.includes(err.kind);
+
 class BADRPreapurement {
-  constructor(page) {
+  /**
+   * @param {object} page   paced BADR page (badrConn.page)
+   * @param {object} [badrConn] BADRConnection — enables the F5 guard
+   *   (f5Since / recoverAfterF5 / noteF5Stop). Without it the flow runs
+   *   unguarded (legacy behaviour).
+   */
+  constructor(page, badrConn = null) {
     this.page = page;
+    this.badrConn = badrConn || null;
+    this._stepStart = undefined;
   }
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -38,15 +62,115 @@ class BADRPreapurement {
       mawb: refNumber,
     });
 
-    // Step 1 — DEDOUANEMENT → Créer une déclaration → loads form in #iframeMenu
-    const iframe = await this._openCreateDeclaration();
+    // One guarded step: an F5 refusal/challenge on any XHR of the flow (27/12
+    // 16:44: 'Please enable JavaScript' on lieuChargCmb_INPUT / btnRefPreapOk
+    // → BlockUI stuck) aborts at once, ONE Accueil recovery refreshes the
+    // TSPD cookie, then BadrSessionError tells the caller to restart the flow
+    // on the recovered session.
+    return await this._guardStep("preapurement_ds", async () => {
+      // Step 1 — DEDOUANEMENT → Créer une déclaration → loads form in #iframeMenu
+      const iframe = await this._openCreateDeclaration();
 
-    // Step 2 — Fill Bureau/Régime/Catégorie inside iframe and confirm
-    await this._fillCreateDeclarationForm(iframe);
+      // Step 2 — Fill Bureau/Régime/Catégorie inside iframe and confirm
+      await this._fillCreateDeclarationForm(iframe);
 
-    // Step 3 — Navigate to Préapurement DS tab (still in iframe after confirm)
-    // Step 4 — Fill form and click OK
-    return await this._fillPreapurementAndRead(iframe, lotInfo, refNumber);
+      // Step 3 — Navigate to Préapurement DS tab (still in iframe after confirm)
+      // Step 4 — Fill form and click OK
+      return await this._fillPreapurementAndRead(iframe, lotInfo, refNumber);
+    });
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  //  F5 GUARD (HUMAN_BEHAVIOUR_SPEC §11, rules R14/R15)
+  // ──────────────────────────────────────────────────────────────────────────
+
+  /** True when F5 refused/challenged a request since the guarded step began. */
+  _f5Hit() {
+    const conn = this.badrConn;
+    const since = this._stepStart;
+    if (!conn || typeof conn.f5Since !== "function" || !(since > 0)) {
+      return false; // no connection / outside a guarded step: never f5Since(0)
+    }
+    return !!conn.f5Since(since);
+  }
+
+  /**
+   * Wraps a flow step with the F5 rules (same contract as
+   * badrDumNormalPartiel._guardStep):
+   *  - hard-stop F5 error (fuse / sticky / session / ipblock / login) → persist
+   *    the cooldown via noteF5Stop then rethrow (the whole run stops);
+   *  - the step throws OR returns while F5 refused/challenged one of its
+   *    requests → ONE Accueil recovery (recoverAfterF5), then BadrSessionError —
+   *    never retry on the stuck DOM (the PrimeFaces callback never fired and
+   *    the BlockUI veil stays up);
+   *  - plain errors pass through unchanged.
+   */
+  async _guardStep(label, stepFn) {
+    const conn = this.badrConn || null;
+    const stepStart = Date.now();
+    const f5Hit = () =>
+      !!(conn && typeof conn.f5Since === "function" && conn.f5Since(stepStart));
+    const abortF5 = async (phase) => {
+      log.warn(
+        `F5 a refusé la requête ${phase} « ${label} » — abandon de l'étape (récupération Accueil / reload, règles F5)…`,
+        {
+          supportId:
+            conn?.lastF5ChallengeInfo?.supportId ||
+            conn?.lastF5XhrInfo?.supportId ||
+            conn?.lastSupportId ||
+            "?",
+        },
+      );
+      if (conn && typeof conn.recoverAfterF5 === "function") {
+        try {
+          await conn.recoverAfterF5(`${label} (${phase})`);
+        } catch (recErr) {
+          if (isHardStopF5(recErr)) throw recErr;
+          log.warn("F5 recovery could not reach Accueil — aborting the step", {
+            error: String(recErr?.message || recErr).split("\n")[0],
+          });
+        }
+      }
+      throw new BadrSessionError(`F5 abort ${phase}: ${label}`);
+    };
+    let result;
+    const prevStepStart = this._stepStart;
+    this._stepStart = stepStart; // inner checks compare conn.f5Since(this._stepStart)
+    try {
+      result = await stepFn();
+    } catch (err) {
+      if (isHardStopF5(err)) {
+        if (conn && typeof conn.noteF5Stop === "function") {
+          await conn.noteF5Stop(err).catch(() => {});
+        }
+        throw err;
+      }
+      if (isF5Error(err) || f5Hit()) await abortF5("pendant");
+      throw err;
+    } finally {
+      this._stepStart = prevStepStart;
+    }
+    // Post-step: an F5 refusal answered the AJAX call of this step (the
+    // PrimeFaces callback never fired) → abort, never continue.
+    if (f5Hit()) await abortF5("après");
+    return result;
+  }
+
+  /**
+   * Waits until `locator` becomes visible, polling every ~400 ms and aborting
+   * at once when F5 refused/challenged a request since the guarded step began
+   * (27/12 16:44: the 'Please enable JavaScript' challenge answered the
+   * PrimeFaces XHR → BlockUI stuck → the old waitFor(120 s) just hung).
+   * Returns true when visible, false on F5 hit or timeout (caller decides).
+   */
+  async _waitVisibleOrF5(locator, timeoutMs) {
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+    for (;;) {
+      if (await locator.isVisible().catch(() => false)) return true;
+      if (this._f5Hit()) return false;
+      if (Date.now() >= deadline) return false;
+      await this.page.waitForTimeout(400);
+    }
   }
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -77,11 +201,23 @@ class BADRPreapurement {
     log.info("Clicking Créer une déclaration (#_2001)…");
     await page.click("#_2001");
 
-    // Wait for the iframe to load the creation form
+    // Wait for the iframe to load the creation form (F5-aware: a challenged
+    // menu XHR leaves the content iframe empty — abort instead of 120 s).
     const iframe = page.frameLocator("#iframeMenu");
-    await iframe
-      .locator("#rootForm\\:btnConfirmer")
-      .waitFor({ timeout: TIMEOUT });
+    const formShown = await this._waitVisibleOrF5(
+      iframe.locator("#rootForm\\:btnConfirmer"),
+      TIMEOUT,
+    );
+    if (!formShown) {
+      if (this._f5Hit()) {
+        throw new BadrSessionError(
+          "F5 abort pendant: preapurement_ds (formulaire création)",
+        );
+      }
+      throw new Error(
+        "Formulaire « Créer une déclaration » non chargé dans l'iframe (délai dépassé)",
+      );
+    }
     log.info("Create declaration form loaded in iframe");
     return iframe;
   }
@@ -145,10 +281,22 @@ class BADRPreapurement {
     log.info("Clicking Confirmer…");
     await iframe.locator("#rootForm\\:btnConfirmer").click();
 
-    // Wait for the declaration tabs to appear inside the iframe
-    await iframe
-      .locator("a[href='#mainTab\\:tab3']")
-      .waitFor({ timeout: TIMEOUT });
+    // Wait for the declaration tabs to appear inside the iframe (F5-aware: a
+    // challenged Confirmer XHR keeps the veil up — abort instead of 120 s).
+    const tabsShown = await this._waitVisibleOrF5(
+      iframe.locator("a[href='#mainTab\\:tab3']"),
+      TIMEOUT,
+    );
+    if (!tabsShown) {
+      if (this._f5Hit()) {
+        throw new BadrSessionError(
+          "F5 abort pendant: preapurement_ds (onglets déclaration)",
+        );
+      }
+      throw new Error(
+        "Onglets de déclaration non affichés après Confirmer (délai dépassé)",
+      );
+    }
     log.info("Declaration created — tabs visible");
   }
 
@@ -189,6 +337,14 @@ class BADRPreapurement {
         );
       }
 
+      // F5 refused/challenged an earlier XHR of this flow → stop filling the
+      // dead form (the guard recovers to Accueil, the caller restarts).
+      if (this._f5Hit()) {
+        throw new BadrSessionError(
+          "F5 abort pendant: preapurement_ds (ligne préapurement)",
+        );
+      }
+
       // Click "Nouveau" — unless the lot row is still open from the previous
       // attempt (a failed Type DS leaves the form open and Nouveau hidden, so
       // waiting on it hung for the full 120 s timeout — 27/12 log).
@@ -202,6 +358,11 @@ class BADRPreapurement {
       // Type DS: DS(01) — verify it stuck, or BADR rejects the lot with
       // "E13532: Type DS: Information obligatoire".
       const typeDsOk = await this._selectTypeDs(iframe, "DS(01)");
+      if (this._f5Hit()) {
+        throw new BadrSessionError(
+          "F5 abort pendant: preapurement_ds (Type DS)",
+        );
+      }
       if (!typeDsOk) {
         lastFailReason = "Type DS non sélectionné";
         continue;
@@ -299,10 +460,22 @@ class BADRPreapurement {
       );
     }
 
+    // F5 refusal/challenge on any XHR of the filled form (27/12 16:44:
+    // lieuChargCmb_INPUT answered by 'Please enable JavaScript') → the OK AJAX
+    // would be challenged too and the BlockUI would stay up: abort before OK.
+    if (this._f5Hit()) {
+      throw new BadrSessionError(
+        "F5 abort pendant: preapurement_ds (avant OK)",
+      );
+    }
+
     // Click OK
     log.info("Clicking OK to load poids brut…");
     await iframe.locator("button[id*='btnRefPreapOk']").click();
     await this.page.waitForTimeout(2000);
+    if (this._f5Hit()) {
+      throw new BadrSessionError("F5 abort pendant: preapurement_ds (OK)");
+    }
 
     // Don't let a blank/rejected lot fall through to a confusing "element not
     // found" error — check BADR's error banner first.
@@ -322,7 +495,17 @@ class BADRPreapurement {
       "#mainTab\\:form3\\:nbrContenantLotId",
     );
 
-    await poidsBrutEl.waitFor({ timeout: TIMEOUT });
+    const resultShown = await this._waitVisibleOrF5(poidsBrutEl, TIMEOUT);
+    if (!resultShown) {
+      if (this._f5Hit()) {
+        throw new BadrSessionError(
+          "F5 abort pendant: preapurement_ds (résultat poids)",
+        );
+      }
+      throw new Error(
+        "Préapurement DS: résultat poids brut non affiché après clic OK (délai dépassé)",
+      );
+    }
 
     const poidsBrut = (await poidsBrutEl.textContent()).trim();
     const nombreContenants = (
@@ -397,6 +580,7 @@ class BADRPreapurement {
    */
   async _selectTypeDs(iframe, label) {
     for (let attempt = 1; attempt <= 3; attempt++) {
+      if (this._f5Hit()) return false; // dead form after an F5 refusal
       const container = iframe
         .locator("div#mainTab\\:form3\\:typeDsId")
         .first();
@@ -507,6 +691,11 @@ class BADRPreapurement {
   async _fillAndVerify(iframe, selector, value, label) {
     const want = String(value ?? "").trim();
     for (let attempt = 1; attempt <= 3; attempt++) {
+      if (this._f5Hit()) {
+        throw new BadrSessionError(
+          "F5 abort pendant: preapurement_ds (saisie champs)",
+        );
+      }
       const el = iframe.locator(selector).first();
       // isVisible({timeout}) does not wait (Playwright ignores the timeout):
       // waitFor actually gives slow BADR panels time to render the field.
@@ -545,3 +734,4 @@ class BADRPreapurement {
 }
 
 module.exports = BADRPreapurement;
+module.exports.BadrSessionError = BadrSessionError;

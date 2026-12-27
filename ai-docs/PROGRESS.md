@@ -5,6 +5,25 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-27 — BADR Préapurement DS: F5 challenge mid-flow (BlockUI stuck) → abort, Accueil recovery, restart
+
+**Problem (user log 16:44):** the Type DS step passed this run (`Préapurement DS form opened` 16:44:14 → `Lieu de chargement selected: ISTAMBOUL ATATUR` 16:44:43), then F5 answered the PrimeFaces XHRs with the JS challenge page: `F5 'Please enable JavaScript' challenge page served to an XHR (BlockUI will stay up)` on `mainTab:form3:lieuChargCmb_INPUT` (16:44:44 and 16:44:46) then on `mainTab:form3:btnRefPreapOk` (16:44:55, supportId 6961270207318889308). `badrPreapurement.js` had no F5 guard at all (no `badrConn`, no `f5Since`): it kept filling the dead form, clicked OK on a challenged session (more refusals), then sat on `poidsBrutEl.waitFor({ timeout: TIMEOUT })` for 120 s and failed with a generic timeout → `prepareLotAndWeightCheck failed`.
+
+**Decision / fixes:**
+- `src/badr/badrPreapurement.js`:
+  - constructor `(page, badrConn = null)`; `BadrSessionError` exported; `_guardStep(label, stepFn)` (same contract as DUM/finalize: hard-stop kinds → `noteF5Stop` + rethrow; F5 refusal/challenge during or after the step → ONE `recoverAfterF5`, then `BadrSessionError("F5 abort <phase>: preapurement_ds")`); `_f5Hit()` compares `conn.f5Since(this._stepStart)` only while a guarded step runs (`_stepStart > 0` — never `f5Since(0)`).
+  - `getPoidsBrut` wraps the whole flow (Steps 1–4) in one `_guardStep("preapurement_ds", …)`.
+  - `_waitVisibleOrF5(locator, ms)`: 400 ms poll of `isVisible()` that returns false at once on `_f5Hit()` — replaces the blind `waitFor({ timeout: TIMEOUT })` for the creation form (`#rootForm:btnConfirmer`), the declaration tabs (`a[href='#mainTab:tab3']`) and the OK result (`poidLotId`); the three throws now carry a clear message (or `BadrSessionError` when F5 hit).
+  - Early aborts inside the flow: top of `_fillPreapurementAndRead`'s attempt loop, after `_selectTypeDs`, before the OK click (a challenge on `lieuChargCmb_INPUT` aborts BEFORE clicking OK → one refusal fewer), after the OK click; `_selectTypeDs` stops at once (`return false`) and `_fillAndVerify` throws `BadrSessionError` when `_f5Hit()`.
+- `electron/main.js`: `new BADRPreapurement(badrConn.page, badrConn)`; retry loop `MAX_PREAP_RETRIES = 3` around `getPoidsBrut` (on `PreapSessionError`: `badrPacing.backoffMs(attempt)` ≈30 s then ≈2 min, fresh instance on the recovered session, `badrConn.throwIfFuse()` first); `prepareLotAndWeightCheckImpl` catch handles F5 hard-stop kinds (`noteF5HardStop` + `{ success: false, f5Stopped: true }`).
+- `electron/main of new pc.js`: same retry loop (old copy: `setTimeout` 30 s) + `new BADRPreapurement(badrConn.page, badrConn)`; `index.js`: conn passed too.
+- `src/badr/badrConnection.js` `navigateToAccueil`: when the shell is still `unknown` after the 8 s settle (keepalive `page.reload` timed out at 30 s — log 16:25:09 → 16:25:18 `état stabilisé {shell:unknown}` → thrown `rejected`), wait `domcontentloaded` (20 s) then re-poll the shell 8 × 500 ms before concluding the state is lost.
+- Tests (`test/badrHuman.test.js`): +11 (preapurement guard pendant / après / hard-stop / plain error, `_f5Hit` needs conn + step start, `_waitVisibleOrF5` visible / F5 / timeout, `_selectTypeDs` stops on F5, main.js retry-loop static guard, no blind `poidsBrutEl.waitFor`, `navigateToAccueil` domcontentloaded wait).
+
+**Files changed:** `src/badr/badrPreapurement.js`, `electron/main.js`, `electron/main of new pc.js`, `index.js`, `src/badr/badrConnection.js`, `test/badrHuman.test.js`, `ai-docs/PROGRESS.md`
+
+---
+
 ## 2026-12-27 — BADR: time-based block cooldown removed ("no block time")
 
 **Problem (user):** the app showed `⚠ BADR block cooldown active until 2026-12-27T12:27:53.408Z (~19 min) — reason: BADR login refused by F5 (support ID 6961270207318403033)` — the operator was locked out until the `retry_after` time. User: "why this and please dont let the blocik until ... let user refresh anytime 'no block time'".

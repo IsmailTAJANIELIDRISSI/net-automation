@@ -73,7 +73,7 @@ async function main() {
     log.info('=== PHASE 3: Préapurement DS weight check ===');
     let poidsInfo = { poidsBrut: null, nombreContenants: null };
     try {
-      const preap = new BADRPreapurement(badrConn.page);
+      const preap = new BADRPreapurement(badrConn.page, badrConn);
       poidsInfo = await preap.getPoidsBrut(lotInfo);
       log.info('Poids brut result', poidsInfo);
     } catch (err) {

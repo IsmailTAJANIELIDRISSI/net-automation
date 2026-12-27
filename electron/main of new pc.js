@@ -1135,8 +1135,29 @@ async function prepareLotAndWeightCheck(acheminement) {
       "BADR",
       "Restarting with MISE EN DOUANE for preapurement check…",
     );
-    const preap = new BADRPreapurement(badrConn.page);
-    const poidsInfo = await preap.getPoidsBrut(lotInfo, resolvedRef);
+    // The préapurement flow is F5-guarded (recover to Accueil + BadrSessionError
+    // on an F5 challenge/refusal): restart it on the recovered session.
+    const { BadrSessionError: PreapSessionError } = BADRPreapurement;
+    const MAX_PREAP_RETRIES = 3;
+    let poidsInfo = null;
+    for (let attempt = 1; attempt <= MAX_PREAP_RETRIES; attempt++) {
+      const preap = new BADRPreapurement(badrConn.page, badrConn);
+      try {
+        poidsInfo = await preap.getPoidsBrut(lotInfo, resolvedRef);
+        break;
+      } catch (err) {
+        if (err instanceof PreapSessionError && attempt < MAX_PREAP_RETRIES) {
+          sendLog(
+            "warn",
+            "BADR",
+            `F5 a refusé une requête pendant le préapurement — retour à l'Accueil effectué, tentative ${attempt + 1}/${MAX_PREAP_RETRIES} dans 30 s…`,
+          );
+          await new Promise((r) => setTimeout(r, 30000));
+          continue;
+        }
+        throw err;
+      }
+    }
 
     const poidsBadr = parseFloat(String(poidsInfo.poidsBrut).replace(",", "."));
     const poidsUser = parseFloat(String(poidMerged).replace(",", "."));

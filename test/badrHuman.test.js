@@ -1601,3 +1601,169 @@ test("lotLookup _pollOrF5: F5 refusal of the step aborts instead of polling to t
   );
   assert.ok(Date.now() - t0 < 2000);
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// badrPreapurement: F5 guard (challenge on PrimeFaces XHR → BlockUI stuck),
+// _waitVisibleOrF5, retry loop in main.js, navigateToAccueil domcontentloaded
+// ─────────────────────────────────────────────────────────────────────────────
+
+const PreapSessionError = BADRPreapurement.BadrSessionError;
+
+test("preapurement guard: F5 refusal during the step → ONE Accueil recovery + BadrSessionError", async () => {
+  const conn = makeConn({ f5Since: () => true });
+  const preap = new BADRPreapurement(null, conn);
+  await assert.rejects(
+    preap._guardStep("preapurement_ds", async () => {
+      throw new Error("locator.waitFor: Timeout 120000ms exceeded");
+    }),
+    (e) =>
+      e instanceof PreapSessionError &&
+      /^F5 abort pendant: preapurement_ds$/.test(e.message),
+  );
+  assert.deepEqual(conn.calls, [["recover", "preapurement_ds (pendant)"]]);
+  assert.equal(preap._stepStart, undefined, "guard clears _stepStart");
+});
+
+test("preapurement guard: step succeeds but F5 challenged its XHR → abort après, never continue", async () => {
+  let hit = false;
+  const conn = makeConn({ f5Since: () => hit });
+  const preap = new BADRPreapurement(null, conn);
+  await assert.rejects(
+    preap._guardStep("preapurement_ds", async () => {
+      hit = true;
+      return { poidsBrut: "10" };
+    }),
+    (e) =>
+      e instanceof PreapSessionError &&
+      /^F5 abort après: preapurement_ds$/.test(e.message),
+  );
+  assert.deepEqual(conn.calls, [["recover", "preapurement_ds (après)"]]);
+});
+
+test("preapurement guard: hard-stop F5 error records the stop then propagates", async () => {
+  const conn = makeConn();
+  const preap = new BADRPreapurement(null, conn);
+  const fuse = new f5.BadrF5Error("fuse tripped", { kind: "fuse" });
+  await assert.rejects(
+    preap._guardStep("preapurement_ds", async () => {
+      throw fuse;
+    }),
+    (e) => e === fuse,
+  );
+  assert.deepEqual(conn.calls, [["stop", "fuse"]]);
+});
+
+test("preapurement guard: plain error without F5 signal passes through unchanged", async () => {
+  const conn = makeConn();
+  const preap = new BADRPreapurement(null, conn);
+  const boom = new Error("boom");
+  await assert.rejects(
+    preap._guardStep("preapurement_ds", async () => {
+      throw boom;
+    }),
+    (e) => e === boom,
+  );
+  assert.deepEqual(conn.calls, []);
+});
+
+test("preapurement _f5Hit: false without connection or guarded step start (never f5Since(0))", () => {
+  let asked = null;
+  const conn = makeConn({
+    f5Since: (since) => {
+      asked = since;
+      return true;
+    },
+  });
+  const bare = Object.create(BADRPreapurement.prototype); // legacy instance
+  assert.equal(bare._f5Hit(), false);
+  const preap = new BADRPreapurement(null, conn);
+  assert.equal(preap._f5Hit(), false); // outside a guarded step
+  assert.equal(asked, null, "f5Since(0) would always be true — never call it");
+  preap._stepStart = Date.now();
+  assert.equal(preap._f5Hit(), true);
+  assert.equal(typeof asked, "number");
+});
+
+test("preapurement _waitVisibleOrF5: visible → true; F5 refusal → false at once (no 120 s hang)", async () => {
+  const preap = new BADRPreapurement(
+    { waitForTimeout: async () => {} },
+    makeConn(),
+  );
+  assert.equal(
+    await preap._waitVisibleOrF5({ isVisible: async () => true }, 120000),
+    true,
+  );
+  preap._stepStart = Date.now();
+  preap.badrConn = makeConn({ f5Since: () => true });
+  const t0 = Date.now();
+  assert.equal(
+    await preap._waitVisibleOrF5({ isVisible: async () => false }, 120000),
+    false,
+  );
+  assert.ok(Date.now() - t0 < 1000, "aborted on the F5 signal instead of waiting");
+});
+
+test("preapurement _waitVisibleOrF5: timeout without F5 → false (caller throws the clear message)", async () => {
+  const preap = new BADRPreapurement(
+    { waitForTimeout: async () => {} },
+    makeConn(),
+  );
+  preap._stepStart = Date.now();
+  assert.equal(
+    await preap._waitVisibleOrF5({ isVisible: async () => false }, 30),
+    false,
+  );
+});
+
+test("preapurement _selectTypeDs: F5 refusal during the flow → returns false without clicking the dead form", async () => {
+  const preap = new BADRPreapurement(
+    { waitForTimeout: async () => {} },
+    makeConn({ f5Since: () => true }),
+  );
+  preap._stepStart = Date.now();
+  const { iframe, calls } = fakeTypeDsIframe(() => true);
+  assert.equal(await preap._selectTypeDs(iframe, "DS(01)"), false);
+  assert.equal(calls.filter((c) => c[0] === "trigger.click").length, 0);
+});
+
+test("badrPreapurement source: guarded flow, F5-aware waits, no blind poidsBrutEl.waitFor", () => {
+  const src = fs.readFileSync(
+    path.join(__dirname, "..", "src", "badr", "badrPreapurement.js"),
+    "utf8",
+  );
+  assert.ok(/getPoidsBrut[\s\S]*?_guardStep\("preapurement_ds"/.test(src));
+  assert.ok(/this\._waitVisibleOrF5\(\s*poidsBrutEl/.test(src));
+  assert.ok(!/poidsBrutEl\.waitFor\(/.test(src), "the 120 s blind wait is gone");
+  assert.ok(/module\.exports\.BadrSessionError = BadrSessionError/.test(src));
+});
+
+test("main.js: préapurement F5 abort restarts the flow (3 attempts, conn passed) + hard-stop returns f5Stopped", () => {
+  const srcMain = fs.readFileSync(
+    path.join(__dirname, "..", "electron", "main.js"),
+    "utf8",
+  );
+  assert.ok(/new BADRPreapurement\(badrConn\.page, badrConn\)/.test(srcMain));
+  assert.ok(
+    !/new BADRPreapurement\(badrConn\.page\)/.test(srcMain),
+    "the preapurement flow must receive the BADRConnection (F5 guard)",
+  );
+  assert.ok(/BadrSessionError: PreapSessionError/.test(srcMain));
+  assert.ok(/MAX_PREAP_RETRIES = 3/.test(srcMain));
+  assert.ok(/F5 a refusé une requête pendant le préapurement/.test(srcMain));
+  assert.ok(/f5Stopped: true/.test(srcMain));
+  const srcMain2 = fs.readFileSync(
+    path.join(__dirname, "..", "electron", "main of new pc.js"),
+    "utf8",
+  );
+  assert.ok(/new BADRPreapurement\(badrConn\.page, badrConn\)/.test(srcMain2));
+});
+
+test("navigateToAccueil: unknown shell after the settle wait → waits domcontentloaded before giving up", () => {
+  const src = fs.readFileSync(
+    path.join(__dirname, "..", "src", "badr", "badrConnection.js"),
+    "utf8",
+  );
+  assert.ok(
+    /waitForLoadState\("domcontentloaded", \{ timeout: 20000 \}\)/.test(src),
+  );
+});
