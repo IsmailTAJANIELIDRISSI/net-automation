@@ -14,10 +14,13 @@
 //
 // Rules: one reconnect per run; never re-login in a loop; never goto hab_index
 // while logged in (go home through the app's Accueil button, or one reload);
-// a block cooldown file stops the next start while the IP is penalised.
+// a block cooldown file can stop the next start while the IP is penalised —
+// OFF by default (config.f5.blockCooldownMin 0 = no block time, the operator
+// can refresh / relaunch at any moment; BADR_BLOCK_COOLDOWN_MIN re-enables it).
 
 const fsp = require("fs").promises;
 const path = require("path");
+const config = require("../config/config");
 const { clickHuman } = require("./humanLayer");
 
 const F5_REJECT_MAX_HTML = 60000;
@@ -77,7 +80,13 @@ async function readBlockState() {
   }
 }
 
-async function writeBlockState({ reason, cooldownMin = 30 }) {
+async function writeBlockState({ reason, cooldownMin = 0 }) {
+  // 0 / negative = no block time (default, user decision 27/12): never leave a
+  // cooldown file behind so the operator can refresh / relaunch immediately.
+  if (!(Number(cooldownMin) > 0)) {
+    await clearBlockState();
+    return null;
+  }
   const now = Date.now();
   const state = {
     blocked_at: new Date(now).toISOString(),
@@ -111,9 +120,23 @@ const isStickyLoginReason = (reason) => {
  * Startup guard: if a previous run wrote a block cooldown that has not expired
  * (and it is not the sticky login rejection), refuse to start — hammering an
  * IP-level penalty only extends it. Returns {blocked, state}.
+ * Cooldown OFF by default (config.f5.blockCooldownMin = 0, or opts.cooldownMin
+ * = 0): any leftover file is cleared and the start is never refused — the
+ * operator can refresh / relaunch at any time ("no block time").
  */
-async function assertNotBlocked(log) {
+async function assertNotBlocked(log, opts = {}) {
   const st = await readBlockState();
+  const cooldownMin = opts.cooldownMin ?? config.f5?.blockCooldownMin ?? 0;
+  if (!(Number(cooldownMin) > 0)) {
+    if (st) {
+      await clearBlockState();
+      log?.(
+        "info",
+        `Cooldown BADR ignoré (BADR_BLOCK_COOLDOWN_MIN=0, aucune attente imposée) — dernier blocage: ${st.reason || "?"}`,
+      );
+    }
+    return { blocked: false, state: st };
+  }
   if (!st) return { blocked: false, state: null };
   const until = Date.parse(st.retry_after || 0);
   if (!until || until <= Date.now()) {

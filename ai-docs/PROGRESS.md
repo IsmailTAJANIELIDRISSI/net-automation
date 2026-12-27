@@ -5,6 +5,25 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-27 — BADR: time-based block cooldown removed ("no block time")
+
+**Problem (user):** the app showed `⚠ BADR block cooldown active until 2026-12-27T12:27:53.408Z (~19 min) — reason: BADR login refused by F5 (support ID 6961270207318403033)` — the operator was locked out until the `retry_after` time. User: "why this and please dont let the blocik until ... let user refresh anytime 'no block time'".
+
+**Cause:** `BADRConnection.connect()` received an F5 refusal answer on the login POST → `BadrF5Error kind "login"` → the `ensureBadrSession` catch wrote `badr_block_state.json` with `retry_after = now + config.f5.blockCooldownMin` (30 min) → `assertNotBlocked()` threw `BadrBlockedError` on every start until that time. A second, independent mechanism (`badrPacing` circuit breaker: 2 network signals / HTTP 429 → shared `blockedUntil` = now + `blockCooldownMs` 45 min) also paused BADR for 45 min.
+
+**Decision / fix — both time-based blocks are OFF by default (0 = no block time):**
+- `src/config/config.js`: `f5.blockCooldownMin` default 30 → **0** (`BADR_BLOCK_COOLDOWN_MIN` env re-enables); `badrPacing.blockCooldownMs` default 45 min → **0** (`BADR_BLOCK_COOLDOWN_MS` re-enables).
+- `src/badr/badrF5.js`: `writeBlockState` with `cooldownMin <= 0` clears any old `badr_block_state.json` and writes nothing; `assertNotBlocked(log, opts)` returns `{blocked:false}` (clearing a leftover file with an info log) when the effective cooldown is 0 — a stale/leftover file never blocks a refresh/relaunch.
+- `src/badr/badrConnection.js` `noteF5Stop`: only writes the cooldown file when `blockCooldownMin > 0`; otherwise clears it and logs "⛔ F5 — arrêt (aucune attente imposée : rafraîchir / relancer à tout moment)".
+- `electron/main.js`: new `noteF5HardStop(err, login)` used by `ensureBadrSession` (login refusal) and the 3 F5 hard-stop catch blocks (finalize DS, Préapurement/DUM, scellés): cooldown file only when enabled, clear message either way ("aucune attente imposée : vous pouvez rafraîchir / relancer à tout moment").
+- `src/badr/badrPacing.js`: with `blockCooldownMs <= 0`, `reportSignal` only journals the signal (warn "aucune pause automatique"), `pauseBadr` is a no-op, `pausedUntil`/`assertNotPaused` ignore any stored pause, and `resetSelfPacing` clears every stored pause (even `blockedKind "badr"`) — old state files / other apps can no longer pause BADR.
+- `.env.example`: `BADR_BLOCK_COOLDOWN_MS=0` and `BADR_BLOCK_COOLDOWN_MIN=0` documented as defaults (uncomment with a value to re-enable).
+- Tests: `test/badrHuman.test.js` config defaults + startup guard updated (default 0 never blocks and clears a leftover file; enabled mode still refuses; sticky/expired cleared); `test/badrPacing.test.js` pause tests pass `blockCooldownMs` explicitly + new test: cooldown 0 never pauses on resets/429, ignores a leftover state pause, `pauseBadr` no-op, `resetSelfPacing` clears it.
+
+**Kept:** F5 budget guards (fuse, reconnect budget), pacing (think pauses, 15 actions/min, 8–20 s between LTAs), login spacing. Only the timed block is gone — an F5 stop still ends the current run with a clear message, but the operator can refresh / relaunch immediately.
+
+**Files changed:** `src/config/config.js`, `src/badr/badrF5.js`, `src/badr/badrConnection.js`, `src/badr/badrPacing.js`, `electron/main.js`, `.env.example`, `test/badrHuman.test.js`, `test/badrPacing.test.js`, `ai-docs/PROGRESS.md`
+
 ## 2026-12-27 — BADR pacing: LTA/hour cap removed (unlimited)
 
 **Problem (user):** 12:39 log `WARN [BADRPacing] Plafond 12 LTA/heure sur BADR atteint — "5EME … (finalisation DS)" attend 5 min` — the user does not want any hourly LTA cap on BADR ("i want it unlimited").

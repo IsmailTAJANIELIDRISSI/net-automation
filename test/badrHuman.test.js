@@ -101,7 +101,14 @@ test("config: human / f5 / busy sections match the spec contract", () => {
   assert.ok(config.f5.maxReconnectsPerRun >= 1);
   assert.ok(config.f5.maxStickyRejections >= 1);
   assert.ok(config.f5.fuseRefusals >= 1);
-  assert.ok(config.f5.blockCooldownMin >= 30);
+  // 27/12 user decision: no block time by default — the operator can refresh /
+  // relaunch anytime. BADR_BLOCK_COOLDOWN_MIN / BADR_BLOCK_COOLDOWN_MS re-enable.
+  if (process.env.BADR_BLOCK_COOLDOWN_MIN === undefined) {
+    assert.equal(config.f5.blockCooldownMin, 0);
+  }
+  if (process.env.BADR_BLOCK_COOLDOWN_MS === undefined) {
+    assert.equal(config.badrPacing.blockCooldownMs, 0);
+  }
   assert.ok(config.busy.waitMs > 0 && config.busy.validationStuckMs > 0);
 });
 
@@ -334,7 +341,7 @@ test("F5 error types + challenge page detection", () => {
   assert.equal(f5.challengeFromText("<html>normal page</html>"), null);
 });
 
-test("startup guard: active F5 cooldown refuses to start; sticky/expired are cleared", async () => {
+test("startup guard: cooldown OFF by default (no block time); when enabled active refuses; sticky/expired cleared", async () => {
   const prev = process.cwd();
   const dir = fs.mkdtempSync(path.join(TMP, "guard-"));
   process.chdir(dir);
@@ -342,15 +349,34 @@ test("startup guard: active F5 cooldown refuses to start; sticky/expired are cle
     const file = path.join(dir, "badr_block_state.json");
     assert.equal((await f5.assertNotBlocked()).blocked, false);
 
+    // Default config (blockCooldownMin 0): a future cooldown file never blocks
+    // — it is cleared and the operator can refresh / relaunch at any moment.
+    await f5.writeBlockState({ reason: "too many F5 refusals (fuse)", cooldownMin: 30 });
+    assert.ok(fs.existsSync(file));
+    const ignored = [];
+    const r0 = await f5.assertNotBlocked((lvl, msg) => ignored.push([lvl, msg]));
+    assert.equal(r0.blocked, false);
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(ignored.length, 1);
+    assert.equal(ignored[0][0], "info");
+
+    // Cooldown explicitly enabled (BADR_BLOCK_COOLDOWN_MIN=30 or opts): an
+    // active cooldown refuses to start.
     await f5.writeBlockState({ reason: "too many F5 refusals (fuse)", cooldownMin: 30 });
     assert.ok(fs.existsSync(file));
     const logs = [];
     await assert.rejects(
-      f5.assertNotBlocked((lvl, msg) => logs.push([lvl, msg])),
+      f5.assertNotBlocked((lvl, msg) => logs.push([lvl, msg]), { cooldownMin: 30 }),
       (err) => f5.isBlockedError(err) && /cooldown/i.test(err.message),
     );
     assert.equal(logs.length, 1);
     assert.equal(logs[0][0], "error");
+
+    // writeBlockState with cooldownMin 0 (or negative) never writes a block time.
+    await f5.writeBlockState({ reason: "x", cooldownMin: 0 });
+    assert.equal(fs.existsSync(file), false);
+    await f5.writeBlockState({ reason: "old block", cooldownMin: -1 });
+    assert.equal(fs.existsSync(file), false);
 
     // sticky login rejection: waiting never helps → cleared, not blocked
     const future = new Date(Date.now() + 10 * 60000).toISOString();
@@ -358,13 +384,20 @@ test("startup guard: active F5 cooldown refuses to start; sticky/expired are cle
       file,
       JSON.stringify({ blocked_at: new Date().toISOString(), reason: "Request Rejected", retry_after: future }),
     );
-    const r = await f5.assertNotBlocked();
+    const r = await f5.assertNotBlocked(undefined, { cooldownMin: 30 });
     assert.equal(r.blocked, false);
     assert.equal(fs.existsSync(file), false);
 
-    // expired cooldown → cleared, not blocked
-    await f5.writeBlockState({ reason: "old block", cooldownMin: -1 });
-    const r2 = await f5.assertNotBlocked();
+    // expired cooldown (enabled mode) → cleared, not blocked
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        blocked_at: new Date(Date.now() - 60000).toISOString(),
+        reason: "old block",
+        retry_after: new Date(Date.now() - 1000).toISOString(),
+      }),
+    );
+    const r2 = await f5.assertNotBlocked(undefined, { cooldownMin: 30 });
     assert.equal(r2.blocked, false);
     assert.equal(fs.existsSync(file), false);
   } finally {

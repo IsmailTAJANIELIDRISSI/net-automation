@@ -22,6 +22,7 @@ const badrPacing = require("../src/badr/badrPacing");
 // run lock shared with the sign app (%LOCALAPPDATA%\MedAfrica\badr_bot.lock).
 const {
   assertNotBlocked,
+  clearBlockState,
   isF5Error,
   writeBlockState,
 } = require("../src/badr/badrF5");
@@ -202,7 +203,8 @@ app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
   // Fresh start: clear OUR OWN pacing counters so a restart never inherits a
   // self-imposed lock-out (login/item counters, self pause). A pause BADR itself
-  // set (real 429 / refusal) is kept. See badrPacing.resetSelfPacing().
+  // set (real 429 / refusal) is kept ONLY when BADR_BLOCK_COOLDOWN_MS > 0
+  // (default 0 = no block time: any stored pause is cleared).
   if (!BADR_OFFLINE) {
     badrPacing.resetSelfPacing().catch((e) =>
       envLog.warn(`resetSelfPacing au démarrage: ${e.message}`),
@@ -430,6 +432,38 @@ async function ensurePortnetSession() {
 // closeSharedSessions/before-quit). null = not acquired yet.
 let badrRunLock = null;
 
+/**
+ * F5 hard stop (fuse / sticky exhausted / reconnect budget spent / IP block /
+ * refused login): persist the IP cooldown (badr_block_state.json) ONLY when one
+ * is configured (config.f5.blockCooldownMin > 0). Default 0 = no block time
+ * (user decision 27/12): any old badr_block_state.json is cleared and the
+ * operator can refresh / relaunch at any moment.
+ * `login` = message for the connect() login-refusal path (err.kind "login" /
+ * "ipblock" / "sticky").
+ */
+async function noteF5HardStop(err, login = false) {
+  const cooldownMin = Number(config.f5?.blockCooldownMin ?? 0);
+  if (cooldownMin > 0) {
+    await writeBlockState({ reason: err.message, cooldownMin }).catch(() => {});
+    sendLog(
+      "error",
+      "BADR",
+      login
+        ? `⛔ F5 a bloqué le login (${err.kind}) — refroidissement ${cooldownMin} min écrit (badr_block_state.json). Ne pas relancer avant expiration.`
+        : `⛔ F5 STOP — ${err.message} — BADR en refroidissement ${cooldownMin} min, ne pas relancer avant expiration.`,
+    );
+    return;
+  }
+  await clearBlockState().catch(() => {});
+  sendLog(
+    "error",
+    "BADR",
+    login
+      ? `⛔ F5 a bloqué le login (${err.kind}) — aucune attente imposée : vous pouvez rafraîchir / relancer à tout moment.`
+      : `⛔ F5 STOP — ${err.message} — aucune attente imposée : vous pouvez rafraîchir / relancer à tout moment.`,
+  );
+}
+
 async function ensureBadrSession() {
   // BADR off: last safety net — nothing may open a BADR session.
   if (BADR_OFFLINE) throw new Error(BADR_OFFLINE_MSG);
@@ -441,8 +475,10 @@ async function ensureBadrSession() {
   }
 
   // Startup guard (badr_block_state.json, written when the F5 fuse tripped or
-  // the IP got blocked): while the cooldown has not expired, refuse to start —
-  // hammering a penalised IP only extends the block.
+  // the IP got blocked, ONLY when BADR_BLOCK_COOLDOWN_MIN > 0): while a
+  // cooldown is configured and not expired, refuse to start — hammering a
+  // penalised IP only extends the block. Default 0 = no block time: any old
+  // file is cleared and the operator can refresh / relaunch at any moment.
   await assertNotBlocked((level, msg) => {
     const lvl = level === "error" ? "error" : level === "warn" ? "warn" : "info";
     sendLog(lvl, "BADR", msg);
@@ -473,17 +509,10 @@ async function ensureBadrSession() {
     await sharedBadrConn.connect();
   } catch (err) {
     // F5 refused the login / the IP is blocked / sticky rejection: never retry
-    // (a fresh attempt only deepens the block) — record the cooldown and stop.
+    // (a fresh attempt only deepens the block) — stop here. A cooldown file is
+    // written only when blockCooldownMin > 0 (default 0 = no block time).
     if (isF5Error(err) && ["ipblock", "login", "sticky", "fuse"].includes(err.kind)) {
-      if (err.kind !== "fuse") {
-        const cooldownMin = config.f5?.blockCooldownMin ?? 30;
-        await writeBlockState({ reason: err.message, cooldownMin }).catch(() => {});
-        sendLog(
-          "error",
-          "BADR",
-          `⛔ F5 a bloqué le login (${err.kind}) — refroidissement ${cooldownMin} min écrit (badr_block_state.json). Ne pas relancer avant expiration.`,
-        );
-      }
+      if (err.kind !== "fuse") await noteF5HardStop(err, true);
       throw err;
     }
     sendLog(
@@ -1770,21 +1799,13 @@ async function finalizeAcceptedOnBadrImpl(acheminement, badrRef) {
     return { success: true, declarationRef: badrRef };
   } catch (err) {
     // F5 hard stop (fuse / sticky exhausted / reconnect budget spent / IP
-    // block / refused login): the connection already persisted the cooldown —
-    // stop here with a clear message instead of retrying on the blocked session.
+    // block / refused login): stop here with a clear message instead of
+    // retrying on the blocked session (cooldown only when blockCooldownMin > 0).
     if (
       isF5Error(err) &&
       ["fuse", "sticky", "session", "ipblock", "login"].includes(err.kind)
     ) {
-      await writeBlockState({
-        reason: err.message,
-        cooldownMin: config.f5?.blockCooldownMin ?? 30,
-      }).catch(() => {});
-      sendLog(
-        "error",
-        "BADR",
-        `⛔ F5 STOP — ${err.message} — BADR en refroidissement, ne pas relancer avant expiration.`,
-      );
+      await noteF5HardStop(err);
       updateAutomationState(folderPath, {
         phase: "portnet_accepted",
         badrRef,
@@ -2986,21 +3007,13 @@ async function runPartielDumFlowImpl(acheminement) {
     const paused = badrPausedResult(id, folderPath, err);
     if (paused) return paused;
     // F5 hard stop (fuse / sticky exhausted / reconnect budget spent / IP block
-    // / refused login): the connection already persisted the cooldown — stop
-    // here with a clear message instead of a generic error.
+    // / refused login): stop here with a clear message instead of a generic
+    // error (cooldown only when blockCooldownMin > 0).
     if (
       isF5Error(err) &&
       ["fuse", "sticky", "session", "ipblock", "login"].includes(err.kind)
     ) {
-      await writeBlockState({
-        reason: err.message,
-        cooldownMin: config.f5?.blockCooldownMin ?? 30,
-      }).catch(() => {});
-      sendLog(
-        "error",
-        "BADR",
-        `⛔ F5 STOP — ${err.message} — BADR en refroidissement, ne pas relancer avant expiration.`,
-      );
+      await noteF5HardStop(err);
       updateAutomationState(folderPath, { phase: "error", error: err.message });
       sendProgress(id, "error", { error: err.message });
       return { success: false, f5Stopped: true, error: err.message };
@@ -4443,20 +4456,12 @@ async function declareScellesPartielFlowImpl(folderPath, signedSerie) {
     sendProgress(id, "done");
     return { ok: true };
   } catch (err) {
-    // F5 hard stop → cooldown persisted, clear message, no automatic retry.
+    // F5 hard stop → clear message, no automatic retry (cooldown only when enabled).
     if (
       isF5Error(err) &&
       ["fuse", "sticky", "session", "ipblock", "login"].includes(err.kind)
     ) {
-      await writeBlockState({
-        reason: err.message,
-        cooldownMin: config.f5?.blockCooldownMin ?? 30,
-      }).catch(() => {});
-      sendLog(
-        "error",
-        "BADR",
-        `⛔ F5 STOP — ${err.message} — BADR en refroidissement, ne pas relancer avant expiration.`,
-      );
+      await noteF5HardStop(err);
       updateAutomationState(folderPath, { error: err.message });
       sendLog(
         "error",

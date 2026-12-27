@@ -76,7 +76,10 @@ const config = {
       .split(",")
       .map((v) => parseInt(v, 10))
       .filter((v) => v > 0),
-    blockCooldownMs: int("BADR_BLOCK_COOLDOWN_MS", 45 * 60000),
+    // 0 = no timed pause when BADR pushes back (user decision 27/12): the
+    // operator can refresh / retry at any moment. Set BADR_BLOCK_COOLDOWN_MS
+    // to a positive number of ms to re-enable the automatic pause.
+    blockCooldownMs: int("BADR_BLOCK_COOLDOWN_MS", 0),
     blockSignals: int("BADR_BLOCK_SIGNALS", 2), // network errors within 5 min
     loginPauseMs: msRange("BADR_LOGIN_PAUSE_MS", 30000, 60000), // before a re-login
     maxLoginsPer15Min: int("BADR_MAX_LOGINS_PER_15MIN", 3),
@@ -98,8 +101,8 @@ const config = {
   // input and installs the anti-remnant script on every document.
   // NOTE: rate caps, think pauses and item spacing are NOT here — they stay in
   // `badrPacing` above (stricter than the reference app and shared across the
-  // apps on this PC: 15 actions/min, no LTA/hour cap, 1–2.5 s think, 4–8 s
-  // long pause every 10–15 actions, 8–20 s between items).
+  // apps on this PC: 15 actions/min, no LTA/hour cap, no timed block cooldown,
+  // 1–2.5 s think, 4–8 s long pause every 10–15 actions, 8–20 s between items).
   human: {
     enabled:
       String(process.env.HUMAN_TIMING ?? "true").trim().toLowerCase() !== "false",
@@ -119,14 +122,19 @@ const config = {
   // ── BADR F5 (BIG-IP ASM) state machine ────────────────────────────────────
   // Budgets from HUMAN_BEHAVIOUR_SPEC.md §13.2 — never retry forever:
   // F5 abort → reload → resume ≤ 3/DUM; ≤ 1 reconnect/run; ≤ 2 sticky
-  // recoveries; fuse 8 refusals with no DUM completed → 30 min cooldown.
+  // recoveries; fuse 8 refusals with no DUM completed → stop the run. The IP
+  // cooldown file (badr_block_state.json) is OFF by default (blockCooldownMin
+  // 0 = no block time: the operator can refresh / relaunch at any moment).
   f5: {
     backoffMs: [10000, 30000, 60000], // before each F5 retry (±20 %)
     maxRetriesPerDum: 3,
     maxReconnectsPerRun: int("BADR_F5_MAX_RECONNECTS", 1),
     maxStickyRejections: int("BADR_F5_MAX_STICKY", 2),
     fuseRefusals: int("BADR_F5_FUSE_REFUSALS", 8),
-    blockCooldownMin: int("BADR_BLOCK_COOLDOWN_MIN", 30),
+    // 0 = no block time (user decision 27/12): after an F5 stop the operator
+    // can refresh / relaunch immediately. Set BADR_BLOCK_COOLDOWN_MIN=<min>
+    // to re-enable the startup cooldown file.
+    blockCooldownMin: int("BADR_BLOCK_COOLDOWN_MIN", 0),
   },
 
   // ── BADR busy / stuck waits (HUMAN_BEHAVIOUR_SPEC.md §10.2) ───────────────

@@ -520,7 +520,8 @@ class BADRConnection {
    * Open the BADR login URL. A navigation that gets NO http answer at all within
    * the timeout is F5 doc failure mode 4 (network/IP-level block: new TCP killed
    * at TLS / fresh browser hangs). Nothing in code helps then — no reload, no
-   * Edge restart, no retry: stop and let the cooldown expire (do NOT hammer).
+   * Edge restart, no retry: stop (do NOT hammer). The cooldown is OFF by
+   * default (no block time); when configured, let it expire.
    */
   async gotoLoginPage() {
     try {
@@ -875,32 +876,45 @@ class BADRConnection {
   }
 
   /**
-   * Persist the IP cooldown (badr_block_state.json) for a hard-stop F5 error
-   * (fuse / sticky / session / ipblock / login): the next launch is refused
-   * until the cooldown expires — never hammer a penalised IP.
+   * Hard-stop F5 error (fuse / sticky / session / ipblock / login): persist the
+   * IP cooldown (badr_block_state.json) ONLY when a cooldown is configured
+   * (config.f5.blockCooldownMin > 0) — the next launch is refused until it
+   * expires (never hammer a penalised IP). Default 0 = no block time: any old
+   * file is cleared and the operator can refresh / relaunch at any moment.
    */
   async noteF5Stop(err) {
     if (!isF5Error(err)) return;
     if (!["fuse", "session", "sticky", "ipblock", "login"].includes(err.kind)) return;
-    const cooldownMin = config.f5?.blockCooldownMin ?? 30;
-    await writeBlockState({ reason: err.message, cooldownMin }).catch(() => {});
-    log.error("⛔ F5 — cooldown written to badr_block_state.json", {
-      minutes: cooldownMin,
-      kind: err.kind,
-      reason: String(err.message).split("\n")[0],
-    });
+    const cooldownMin = Number(config.f5?.blockCooldownMin ?? 0);
+    const reason = String(err.message).split("\n")[0];
+    if (cooldownMin > 0) {
+      await writeBlockState({ reason: err.message, cooldownMin }).catch(() => {});
+      log.error("⛔ F5 — cooldown written to badr_block_state.json", {
+        minutes: cooldownMin,
+        kind: err.kind,
+        reason,
+      });
+      return;
+    }
+    await clearBlockState().catch(() => {});
+    log.error(
+      "⛔ F5 — arrêt (aucune attente imposée : rafraîchir / relancer à tout moment)",
+      { kind: err.kind, reason },
+    );
   }
 
   /**
    * Recovery after an F5 refusal hit a normal flow step (HUMAN_BEHAVIOUR_SPEC
    * §11, rules R14/R15):
-   *   • fuse tripped → persist the cooldown file (badr_block_state.json) and
-   *     throw kind "fuse" — the run must stop;
+   *   • fuse tripped → persist the cooldown file (badr_block_state.json) when
+   *     a cooldown is configured (blockCooldownMin > 0) and throw kind "fuse"
+   *     — the run must stop;
    *   • back to Accueil: Accueil button → ONE reload (the TSPD script runs),
    *     then navigateToAccueil() applies the F5 rules (sticky cookie-clear,
    *     single reconnect budget, never goto(hab_index));
    *   • a hard-stop F5 error (sticky / session / ipblock / login / fuse)
-   *     writes the cooldown file then propagates to abort the run.
+   *     writes the cooldown file (when enabled) then propagates to abort the
+   *     run.
    * Returns the screen info reached after recovery, or throws.
    */
   async recoverAfterF5(reason = "") {

@@ -138,8 +138,9 @@ test("waits started before a paced click get room for the pause", async () => {
   assert.ok(opts.timeout > 20000 + 60000);
 });
 
-test("2 connection resets → BADR paused 45 min, no more requests, event sent", async () => {
-  const { p, advance } = make();
+test("2 connection resets → BADR paused 45 min (cooldown enabled), no more requests, event sent", async () => {
+  const CD = 45 * 60000;
+  const { p, advance } = make({ blockCooldownMs: CD });
   const events = [];
   p.on("paused", (e) => events.push(e));
   const raw = new Page();
@@ -153,19 +154,19 @@ test("2 connection resets → BADR paused 45 min, no more requests, event sent",
   raw.calls.length = 0;
   await assert.rejects(page.locator("#x").click(), (e) => isPausedError(e));
   assert.deepEqual(raw.calls, []); // nothing sent while paused
-  advance(config.badrPacing.blockCooldownMs + 1000);
+  advance(CD + 1000);
   assert.equal(p.isPaused(), false);
 });
 
-test("HTTP 429 → paused at once", async () => {
-  const { p } = make();
+test("HTTP 429 → paused at once (cooldown enabled)", async () => {
+  const { p } = make({ blockCooldownMs: 45 * 60000 });
   await p.reportSignal("http429", "429 https://badr.douane.gov.ma/x");
   assert.equal(p.isPaused(), true);
   assert.throws(() => p.assertNotPaused(), /BADR en pause jusqu'à .*trop de requêtes/);
 });
 
 test("the pause is shared: another app on the same dir sees it", async () => {
-  const a = make();
+  const a = make({ blockCooldownMs: 45 * 60000 });
   const b = new BADRPacing({ cfg: a.p.cfg, now: a.now, logActions: false });
   await a.p.pauseBadr("test", 60000);
   assert.equal(b.isPaused(), true);
@@ -197,8 +198,9 @@ test("session expired twice quickly → re-login spaced, BADR never locked out",
   assert.ok(logins.every((e) => e.ms >= 30000 && e.ms <= 60000));
 });
 
-test("resetSelfPacing: a restart clears our counters + self pause, keeps a BADR 429 pause", async () => {
-  const { p, advance } = make();
+test("resetSelfPacing: a restart clears our counters + self pause, keeps a BADR 429 pause (cooldown enabled)", async () => {
+  const CD = 45 * 60000;
+  const { p, advance } = make({ blockCooldownMs: CD });
   // A self-imposed pause is cleared on restart…
   await p.pauseBadr("test self", 60000, "", "self");
   assert.equal(p.isPaused(), true);
@@ -209,8 +211,45 @@ test("resetSelfPacing: a restart clears our counters + self pause, keeps a BADR 
   assert.equal(p.isPaused(), true);
   await p.resetSelfPacing();
   assert.equal(p.isPaused(), true);
-  advance(config.badrPacing.blockCooldownMs + 1000);
+  advance(CD + 1000);
   assert.equal(p.isPaused(), false);
+});
+
+test("block cooldown OFF by default (0): signals never pause, stored pause ignored, page keeps working", async () => {
+  const { p } = make({ blockCooldownMs: 0 });
+  const events = [];
+  p.on("paused", (e) => events.push(e));
+  // two connection resets (would trip the default 2-signal breaker) + HTTP 429
+  const raw = new Page();
+  const page = p.wrap(raw);
+  raw.fail = "ERR_CONNECTION_RESET";
+  await assert.rejects(page.goto("https://badr.douane.gov.ma:40444/badr"));
+  await assert.rejects(page.goto("https://badr.douane.gov.ma:40444/badr"));
+  await p.reportSignal("http429", "429 https://badr.douane.gov.ma/x");
+  assert.equal(p.isPaused(), false);
+  assert.equal(events.length, 0);
+  // the next action still goes through (no BadrPausedError)
+  raw.fail = null;
+  raw.calls.length = 0;
+  await page.locator("#x").click();
+  assert.deepEqual(raw.calls, ["click #x"]);
+
+  // pauseBadr is a no-op without a cooldown
+  await p.pauseBadr("test", 60000, "", "badr");
+  assert.equal(p._readState().blockedUntil || 0, 0);
+
+  // a leftover pause in the shared state (previous run / other app / old
+  // version) is ignored and cleared on startup
+  await p._withState((st) => {
+    st.blockedUntil = p.now() + 30 * 60000;
+    st.blockedReason = "BADR login refused by F5";
+    st.blockedKind = "badr";
+  });
+  assert.equal(p.pausedUntil(), 0);
+  assert.equal(p.isPaused(), false);
+  assert.doesNotThrow(() => p.assertNotPaused());
+  await p.resetSelfPacing();
+  assert.equal(p._readState().blockedUntil, 0);
 });
 
 test("items: one at a time, 8–20 s between two, nested item just runs", async () => {
@@ -236,6 +275,27 @@ test("items per hour cap waits for the oldest to be an hour old", async () => {
   const cap = pauses.filter((e) => e.kind === "items-per-hour");
   assert.equal(cap.length, 1);
   assert.ok(cap[0].ms > 59 * 60000);
+});
+
+test("items per hour cap: 0 = unlimited — no items-per-hour pause, state not grown (27/12)", async () => {
+  const { p, pauses } = make({ maxItemsPerHour: 0 });
+  for (let i = 0; i < 25; i++) await p.runItem(`LTA ${i}`, async () => {});
+  assert.equal(pauses.filter((e) => e.kind === "items-per-hour").length, 0);
+  assert.equal((p._readState().items || []).length, 0);
+  // the rest of the pacing still runs: think pauses + between-items pauses
+  assert.ok(pauses.some((e) => e.kind === "think-item"));
+  assert.ok(pauses.some((e) => e.kind === "between-items"));
+});
+
+test("config: the LTA/hour cap is off by default (0 = unlimited)", () => {
+  // dotenv loads .env at require time — skip when the env overrides the key.
+  if (process.env.BADR_MAX_ITEMS_PER_HOUR !== undefined) return;
+  assert.equal(config.badrPacing.maxItemsPerHour, 0);
+});
+
+test("config: block cooldown is off by default (0 = no block time, 27/12)", () => {
+  if (process.env.BADR_BLOCK_COOLDOWN_MS !== undefined) return;
+  assert.equal(config.badrPacing.blockCooldownMs, 0);
 });
 
 test("keepalive only after 7–11 min without BADR action", async () => {

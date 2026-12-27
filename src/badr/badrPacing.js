@@ -16,10 +16,13 @@
  *     optional cap of items per hour, disabled by default (runItem);
  *   - login guard: pause before a re-login, a re-login after a session expiry
  *     at most once per 10 min, at most 3 logins per 15 min;
- *   - circuit breaker: on signs of blocking (connection reset/refused,
- *     HTTP 429/403, navigation timeouts) ALL BADR activity stops for 45 min,
- *     the operator is notified (event "paused") and the state is shared with
- *     the other apps (a restart does not resume early);
+ *   - circuit breaker (OPTIONAL, OFF by default — blockCooldownMs 0 = "no
+ *     block time", user decision 27/12): on signs of blocking (connection
+ *     reset/refused, HTTP 429/403, navigation timeouts) ALL BADR activity used
+ *     to stop for 45 min (event "paused", state shared with the other apps).
+ *     With the default 0, signals are only journaled: no timed pause, the
+ *     operator can refresh / relaunch at any moment (BADR_BLOCK_COOLDOWN_MS
+ *     re-enables it);
  *   - every BADR action is logged with a timestamp (logs/badr-actions-*.log)
  *     and to the Python-compatible CSV journal (logs/badr_actions_*.csv).
  *
@@ -252,6 +255,10 @@ class BADRPacing extends EventEmitter {
 
   /** Paused until (ms epoch), or 0. Shared with the other apps. */
   pausedUntil() {
+    // Circuit breaker OFF (blockCooldownMs 0 = default, "no block time"): any
+    // stored pause (leftover state file, another app) is ignored — the
+    // operator can refresh / relaunch at any moment.
+    if (!(Number(this.cfg.blockCooldownMs) > 0)) return 0;
     const st = this._readState();
     return st.blockedUntil > this.now() ? st.blockedUntil : 0;
   }
@@ -262,6 +269,7 @@ class BADRPacing extends EventEmitter {
 
   /** Throws BadrPausedError while BADR activity is paused. */
   assertNotPaused() {
+    if (!(Number(this.cfg.blockCooldownMs) > 0)) return;
     const st = this._readState();
     if (st.blockedUntil > this.now()) {
       const at = new Date(st.blockedUntil).toLocaleTimeString("fr-FR", {
@@ -277,6 +285,14 @@ class BADRPacing extends EventEmitter {
 
   /** Stop ALL BADR activity for `ms` (every app), log it and notify. */
   async pauseBadr(reason, ms = this.cfg.blockCooldownMs, detail = "", kind = "badr") {
+    // Circuit breaker OFF (blockCooldownMs 0 = default, "no block time"):
+    // never write a timed pause — BADR can be refreshed / retried at once.
+    if (!(Number(this.cfg.blockCooldownMs) > 0) || !(Number(ms) > 0)) {
+      log.warn(
+        `Pause BADR ignorée (BADR_BLOCK_COOLDOWN_MS=0, aucune attente imposée) — ${reason}${detail ? ` (${detail})` : ""}`,
+      );
+      return;
+    }
     const until = this.now() + ms;
     let isNew = false;
     await this._withState((st) => {
@@ -306,6 +322,15 @@ class BADRPacing extends EventEmitter {
     this._signals = this._signals.filter((t) => now - t < SIGNAL_WINDOW_MS);
     this._signals.push(now);
     this._logLine("SIGNAL", kind, detail);
+    // Circuit breaker OFF (blockCooldownMs 0 = default, "no block time"):
+    // journal the signal only, never pause.
+    if (!(Number(this.cfg.blockCooldownMs) > 0)) {
+      this._signals = [];
+      log.warn(
+        `Signal BADR « ${kind} » (${detail || "?"}) — aucune pause automatique (BADR_BLOCK_COOLDOWN_MS=0)`,
+      );
+      return;
+    }
     const immediate = kind === "http429" || kind === "too-many-requests";
     if (immediate || this._signals.length >= this.cfg.blockSignals) {
       this._signals = [];
@@ -322,9 +347,11 @@ class BADRPacing extends EventEmitter {
 
   /**
    * Clear OUR OWN pacing accumulators so a restart never inherits a lock-out.
-   * Wipes the login / item counters and a self-imposed pause. A pause set
+   * Wipes the login / item counters and any self-imposed pause. A pause set
    * because BADR itself pushed back (blockedKind "badr": a real 429 / refusal)
-   * is kept — that one reflects BADR's own limit, not ours. Call once at startup.
+   * is kept ONLY when the circuit breaker is enabled (blockCooldownMs > 0);
+   * with the default 0 ("no block time") every stored pause is cleared so the
+   * operator can refresh / relaunch at any moment. Call once at startup.
    */
   async resetSelfPacing() {
     return this._withState((st) => {
@@ -332,7 +359,8 @@ class BADRPacing extends EventEmitter {
       st.items = [];
       st.lastExpiryRelogin = 0;
       st.lastItemEndAt = 0;
-      if (st.blockedUntil > this.now() && st.blockedKind !== "badr") {
+      const keepBlock = Number(this.cfg.blockCooldownMs) > 0 && st.blockedKind === "badr";
+      if (st.blockedUntil > 0 && !keepBlock) {
         st.blockedUntil = 0;
         st.blockedReason = "";
         st.blockedAt = 0;
