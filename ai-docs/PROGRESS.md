@@ -5,6 +5,22 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-27 — BADR Préapurement DS: Type DS never selected + 120 s hang on retry
+
+**Problem (user log + DOM of `mainTab:form3:typeDsId`):** every lot logged `Préapurement DS form opened` then 3× `WARN Liste Type DS non ouverte` → `Nouvelle tentative 2/3 (Type DS non sélectionné)` → `ERROR … waiting for locator('#iframeMenu').contentFrame().locator('button[name*="btnNouveauPreap"]') to be visible (120000ms)`. Causes found in `badrPreapurement.js`:
+- `_selectTypeDs` matched `iframe.locator("li[data-label='DS(01)']").first()` — hidden/stale PrimeFaces panels leave invisible duplicates in the DOM, so `.first()` could be an invisible node and the 5 s `waitFor(visible)` timed out; the trigger click was `.catch(() => {})` (errors swallowed).
+- The confirmation `container.textContent().includes(label)` was vacuous: the container holds the hidden `<select id="mainTab:form3:typeDsId_input">` listing every `<option>` (`DS(01)`, `DS MEAD(03)`…), so it contained "DS(01)" even when the visible label still showed "Choisir un type de DS". Same bug in `badrDumNormalPartiel._selectTypeDs`.
+- After a Type DS failure the form stays open (`btnNouveauPreap` hidden); the retry loop always ran `btnNouveau.waitFor({ timeout: TIMEOUT })` (120 s) → the hang. `badrDumNormalPartiel` already had `_clickNouveauIfClosed`; `badrPreapurement` did not.
+
+**Decision / fixes (`src/badr/badrPreapurement.js`):**
+- New `_clickNouveauIfClosed(iframe)` (same contract as DUM): Type DS trigger visible → `"open"` (no click); else bounded `click({ timeout: 20000 })`, tolerated if the trigger appeared anyway; retry loop uses it instead of `btnNouveau.waitFor(120 s)` + click. Selector widened to `button[name*='btnNouveauPreap'], button[id*='btnNouveauPreap']`.
+- `_selectTypeDs`: trigger `click({ timeout: 10000 })` errors are logged (`Type DS trigger clic en échec…`), option lookup is `li[data-label='…'].filter({ visible: true }).first()` — iframe body 5 s, top-document fallback 1 s; option click bounded to 10 s and errors logged; Escape closes a half-open panel before retrying.
+- New `_typeDsConfirmed(iframe, label)`: true only if the rendered `.ui-selectonemenu-label` text equals the label, or (fallback) the hidden `<select id="mainTab:form3:typeDsId_input">` value equals the option code (`DS(01)` → `01`). `container.textContent()` is never used again.
+- `src/badr/badrDumNormalPartiel.js`: `_selectTypeDs` aligned with the same visible-only option lookup + `_typeDsConfirmed` check (its `_clickNouveauIfClosed` was already there).
+- Tests (`test/badrHuman.test.js`): +9 (visible filter, vacuous hidden-option text rejected for both classes, wrong option never confirms, select-value fallback, Escape on never-opened list, `BADRPreapurement._clickNouveauIfClosed` ×3, static guard: no `btnNouveau.waitFor` / `containerText` in `badrPreapurement.js`); `npm test` 149/149.
+
+**Files changed:** `src/badr/badrPreapurement.js`, `src/badr/badrDumNormalPartiel.js`, `test/badrHuman.test.js`, `ai-docs/PROGRESS.md`
+
 ## 2026-12-26 — "LTA done" emails: add the Lieu de chargement
 
 **Need:** the email sent when an LTA is handled (with the DS ref) must also carry the LTA's lieu from `acheminement.json` (e.g. "JEDDAH K/ABDUL A") — in the subject and in the content.

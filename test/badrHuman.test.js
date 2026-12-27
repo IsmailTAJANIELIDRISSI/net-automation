@@ -28,6 +28,7 @@ const tabNav = require("../src/badr/tabNav");
 const stealth = require("../src/badr/badrStealth");
 const BADRDumNormalPartiel = require("../src/badr/badrDumNormalPartiel");
 const { BadrSessionError } = BADRDumNormalPartiel;
+const BADRPreapurement = require("../src/badr/badrPreapurement");
 
 /** Pacing on a virtual clock + its own shared dir; records every pause. */
 function make(over = {}) {
@@ -772,44 +773,81 @@ test("_declarationClosed: true only on Accueil (home shell + clear iframe + idle
   assert.equal(await mk(broken)._declarationClosed(), false);
 });
 
-function fakeTypeDsIframe(visibleOnWait) {
+function fakeTypeDsIframe(visibleOnWait, opts = {}) {
   const calls = [];
   let waits = 0;
+  const labelText =
+    opts.labelText === undefined ? "DS(01)" : opts.labelText;
+  const selectValue =
+    opts.selectValue === undefined ? "01" : opts.selectValue;
   const trigger = {
-    waitFor: async (opts) => {
+    waitFor: async (o) => {
       waits++;
-      calls.push(["wait", opts.state, opts.timeout]);
+      calls.push(["wait", o.state, o.timeout]);
       if (!visibleOnWait(waits)) throw new Error("Timeout exceeded");
     },
-    click: async () => calls.push(["trigger.click"]),
+    click: async (o) => calls.push(["trigger.click", o && o.timeout]),
+    press: async (k) => calls.push(["trigger.press", k]),
   };
   const item = {
-    first: () => ({
-      waitFor: async () => calls.push(["item.waitFor"]),
-      click: async () => calls.push(["item.click"]),
-    }),
+    filter: (f) => {
+      calls.push(["item.filter", f && f.visible]);
+      return item;
+    },
+    first: () => item,
+    waitFor: async (o) => {
+      calls.push(["item.waitFor", o && o.timeout]);
+      if (opts.itemVisible === false) throw new Error("Timeout exceeded");
+    },
+    click: async (o) => calls.push(["item.click", o && o.timeout]),
   };
   const container = {
-    locator: () => ({ first: () => trigger }),
-    textContent: async () => "DS(01)",
+    locator: (sel) => {
+      if (sel.includes("ui-selectonemenu-label")) {
+        return { first: () => ({ textContent: async () => labelText }) };
+      }
+      return { first: () => trigger };
+    },
+    // What the old vacuous check read: the hidden <select> lists every
+    // <option>, so its text always contains"DS(01)" whatever is selected.
+    textContent: async () => "Choisir un type de DS DS(01)",
   };
   const iframe = {
-    locator: (sel) =>
-      sel.includes("typeDsId") ? { first: () => container } : item,
+    locator: (sel) => {
+      if (sel.includes("typeDsId_input")) {
+        return { first: () => ({ inputValue: async () => selectValue }) };
+      }
+      if (sel.includes("typeDsId")) return { first: () => container };
+      return item;
+    },
   };
-  return { iframe, calls };
+  const page = {
+    waitForTimeout: async () => {},
+    locator: () => ({
+      filter: () => ({
+        first: () => ({
+          waitFor: async (o) => {
+            calls.push(["item.waitFor", o && o.timeout]);
+            throw new Error("Timeout exceeded");
+          },
+        }),
+      }),
+    }),
+    keyboard: { press: async () => {} },
+  };
+  return { iframe, page, calls };
 }
 
 test("_selectTypeDs: waits with waitFor (8 s then 4 s), never isVisible", async () => {
   const dum = Object.create(BADRDumNormalPartiel.prototype);
-  dum.page = { waitForTimeout: async () => {} };
-  const { iframe, calls } = fakeTypeDsIframe((n) => n >= 2);
+  const { iframe, page, calls } = fakeTypeDsIframe((n) => n >= 2);
+  dum.page = page;
   const ok = await dum._selectTypeDs(iframe, "DS(01)");
   assert.equal(ok, true);
   assert.deepEqual(calls[0], ["wait", "visible", 8000]);
   assert.deepEqual(calls[1], ["wait", "visible", 4000]);
   assert.equal(calls.filter((c) => c[0] === "trigger.click").length, 1);
-  assert.deepEqual(calls[calls.length - 1], ["item.click"]);
+  assert.deepEqual(calls[calls.length - 1], ["item.click", 10000]);
 });
 
 test("_selectTypeDs: trigger never visible → 3 bounded waits, returns false", async () => {
@@ -823,6 +861,88 @@ test("_selectTypeDs: trigger never visible → 3 bounded waits, returns false", 
     ["wait", "visible", 4000],
     ["wait", "visible", 4000],
   ]);
+});
+
+test("_selectTypeDs: only visible option items are targeted (hidden duplicates ignored)", async () => {
+  const preap = Object.create(BADRPreapurement.prototype);
+  const { iframe, page, calls } = fakeTypeDsIframe(() => true);
+  preap.page = page;
+  assert.equal(await preap._selectTypeDs(iframe, "DS(01)"), true);
+  const filters = calls.filter((c) => c[0] === "item.filter");
+  assert.equal(filters.length, 1);
+  assert.deepEqual(filters[0], ["item.filter", true]);
+  assert.deepEqual(
+    calls.find((c) => c[0] === "item.waitFor"),
+    ["item.waitFor", 5000],
+  );
+  assert.deepEqual(
+    calls.find((c) => c[0] === "item.click"),
+    ["item.click", 10000],
+  );
+});
+
+test("_selectTypeDs: hidden <select> option text no longer confirms the selection (dum + preap)", async () => {
+  for (const [Ctor, name] of [
+    [BADRDumNormalPartiel, "dum"],
+    [BADRPreapurement, "preap"],
+  ]) {
+    const inst = Object.create(Ctor.prototype);
+    const { iframe, page, calls } = fakeTypeDsIframe(() => true, {
+      labelText: "Choisir un type de DS",
+      selectValue: "",
+    });
+    inst.page = page;
+    assert.equal(
+      await inst._selectTypeDs(iframe, "DS(01)"),
+      false,
+      `${name}: empty selection must not be confirmed by the hidden <option> text`,
+    );
+    assert.equal(
+      calls.filter((c) => c[0] === "item.click").length,
+      3,
+      `${name}: all 3 attempts run when the label never shows DS(01)`,
+    );
+  }
+});
+
+test("_selectTypeDs: a different selected option (DS MEAD(03)) never confirms DS(01)", async () => {
+  const preap = Object.create(BADRPreapurement.prototype);
+  const { iframe, page, calls } = fakeTypeDsIframe(() => true, {
+    labelText: "DS MEAD(03)",
+    selectValue: "03",
+  });
+  preap.page = page;
+  assert.equal(await preap._selectTypeDs(iframe, "DS(01)"), false);
+  assert.equal(calls.filter((c) => c[0] === "item.click").length, 3);
+});
+
+test("_selectTypeDs: confirmation falls back to the hidden select value when the label text lags", async () => {
+  const preap = Object.create(BADRPreapurement.prototype);
+  const { iframe, page } = fakeTypeDsIframe(() => true, {
+    labelText: "Choisir un type de DS",
+    selectValue: "01",
+  });
+  preap.page = page;
+  assert.equal(await preap._selectTypeDs(iframe, "DS(01)"), true);
+});
+
+test("_selectTypeDs: option list never visible → 3 attempts (5 s iframe + 1 s top) + Escape, returns false", async () => {
+  const preap = Object.create(BADRPreapurement.prototype);
+  const { iframe, page, calls } = fakeTypeDsIframe(() => true, {
+    itemVisible: false,
+  });
+  preap.page = page;
+  assert.equal(await preap._selectTypeDs(iframe, "DS(01)"), false);
+  assert.equal(calls.filter((c) => c[0] === "trigger.click").length, 3);
+  assert.equal(
+    calls.filter((c) => c[0] === "trigger.press" && c[1] === "Escape")
+      .length,
+    3,
+  );
+  const itemWaits = calls
+    .filter((c) => c[0] === "item.waitFor")
+    .map((c) => c[1]);
+  assert.deepEqual(itemWaits.slice(0, 2), [5000, 1000]);
 });
 
 function fakeNouveauIframe({ rowOpen, onClick }) {
@@ -897,6 +1017,71 @@ test("_clickNouveauIfClosed: click times out and the row is still closed → ret
   await assert.rejects(
     dum._clickNouveauIfClosed(iframe),
     /Timeout 20000ms exceeded/,
+  );
+});
+
+test("BADRPreapurement._clickNouveauIfClosed: form still open after a Type DS failure → no click on hidden Nouveau", async () => {
+  const preap = Object.create(BADRPreapurement.prototype);
+  const pageCalls = [];
+  preap.page = { waitForTimeout: async () => pageCalls.push("wait") };
+  const { iframe, calls } = fakeNouveauIframe({
+    rowOpen: true,
+    onClick: async () => {},
+  });
+  assert.equal(await preap._clickNouveauIfClosed(iframe), "open");
+  assert.deepEqual(calls, []);
+  assert.deepEqual(pageCalls, []);
+});
+
+test("BADRPreapurement._clickNouveauIfClosed: form closed → click bounded to 20 s (not the 120 s timeout)", async () => {
+  const preap = Object.create(BADRPreapurement.prototype);
+  const pageCalls = [];
+  preap.page = { waitForTimeout: async () => pageCalls.push("wait") };
+  const { iframe, calls } = fakeNouveauIframe({
+    rowOpen: false,
+    onClick: async (setOpen) => setOpen(),
+  });
+  assert.equal(await preap._clickNouveauIfClosed(iframe), "clicked");
+  assert.deepEqual(calls, [["click", 20000]]);
+  assert.deepEqual(pageCalls, ["wait"]);
+});
+
+test("BADRPreapurement._clickNouveauIfClosed: click timeout but the form opened → tolerated; still closed → rethrown", async () => {
+  const preap = Object.create(BADRPreapurement.prototype);
+  preap.page = { waitForTimeout: async () => {} };
+  const opened = fakeNouveauIframe({
+    rowOpen: false,
+    onClick: async (setOpen) => {
+      setOpen();
+      throw new Error("locator.click: Timeout 20000ms exceeded");
+    },
+  });
+  assert.equal(await preap._clickNouveauIfClosed(opened.iframe), "clicked");
+  const closed = fakeNouveauIframe({
+    rowOpen: false,
+    onClick: async () => {
+      throw new Error("locator.click: Timeout 20000ms exceeded");
+    },
+  });
+  await assert.rejects(
+    preap._clickNouveauIfClosed(closed.iframe),
+    /Timeout 20000ms exceeded/,
+  );
+});
+
+test("badrPreapurement retry: never awaits the (hidden) Nouveau with the 120 s timeout; no vacuous container text check", () => {
+  const src = fs.readFileSync(
+    path.join(__dirname, "..", "src", "badr", "badrPreapurement.js"),
+    "utf8",
+  );
+  assert.ok(
+    !/btnNouveau\.waitFor/.test(src),
+    "Nouveau must not be awaited: after a failed attempt the form is still open and the button hidden",
+  );
+  assert.ok(/this\._clickNouveauIfClosed\(iframe\)/.test(src));
+  assert.ok(
+    !/containerText/.test(src),
+    "the hidden <select> text must never confirm Type DS",
   );
 });
 

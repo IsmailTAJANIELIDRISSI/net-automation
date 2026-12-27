@@ -2137,6 +2137,13 @@ class BADRDumNormalPartiel {
    * BADR's panel is still re-rendering (same slow-AJAX issue as the plain
    * inputs), which previously left Type DS unset and got the whole lot
    * rejected by BADR with "E13532: Type DS: Information obligatoire".
+   *
+   * 27/12 (aligned with badrPreapurement.js): only visible option items
+   * count — hidden/stale panels keep li[data-label='DS(01)'] nodes in the
+   * DOM and .first() could target an invisible duplicate; and the
+   * confirmation reads the rendered .ui-selectonemenu-label text (or the
+   * hidden select's value), never container.textContent() which always
+   * contains every <option> text.
    */
   async _selectTypeDs(iframe, label) {
     for (let attempt = 1; attempt <= 3; attempt++) {
@@ -2150,34 +2157,90 @@ class BADRDumNormalPartiel {
         .then(() => true)
         .catch(() => false);
       if (!visible) {
-        log.warn(`Step 5 — Type DS trigger non visible (tentative ${attempt}/3)`);
-        await this.page.waitForTimeout(500);
-        continue;
-      }
-      await trigger.click().catch(() => {});
-      const item = iframe.locator(`li[data-label='${label}']`);
-      const appeared = await item
-        .first()
-        .waitFor({ state: "visible", timeout: 5000 })
-        .then(() => true)
-        .catch(() => false);
-      if (!appeared) {
         log.warn(
-          `Step 5 — liste Type DS non ouverte (tentative ${attempt}/3)`,
+          `Step 5 — Type DS trigger non visible (tentative ${attempt}/3)`,
         );
         await this.page.waitForTimeout(500);
         continue;
       }
-      await item.first().click().catch(() => {});
+      let clickErr = "";
+      await trigger.click({ timeout: 10000 }).catch((err) => {
+        clickErr =
+          (err && err.message ? err.message.split("\n")[0] : String(err));
+      });
+      if (clickErr) {
+        log.warn(
+          `Step 5 — Type DS trigger clic en échec (tentative ${attempt}/3): ${clickErr}`,
+        );
+      }
+      let item = null;
+      for (const [scope, waitMs] of [
+        [iframe, 5000],
+        [this.page, 1000],
+      ]) {
+        if (!scope) continue;
+        const candidate = scope
+          .locator(`li[data-label='${label}']`)
+          .filter({ visible: true })
+          .first();
+        const appeared = await candidate
+          .waitFor({ state: "visible", timeout: waitMs })
+          .then(() => true)
+          .catch(() => false);
+        if (appeared) {
+          item = candidate;
+          break;
+        }
+      }
+      if (!item) {
+        log.warn(
+          `Step 5 — liste Type DS non ouverte (tentative ${attempt}/3${clickErr ? ` — trigger: ${clickErr}` : ""})`,
+        );
+        await trigger.press("Escape").catch(() => {});
+        await this.page.waitForTimeout(500);
+        continue;
+      }
+      let itemErr = "";
+      await item.click({ timeout: 10000 }).catch((err) => {
+        itemErr =
+          (err && err.message ? err.message.split("\n")[0] : String(err));
+      });
       await this.page.waitForTimeout(300);
-      const containerText = await container.textContent().catch(() => "");
-      if (String(containerText).includes(label)) return true;
+      if (!itemErr && (await this._typeDsConfirmed(iframe, label))) {
+        return true;
+      }
       log.warn(
-        `Step 5 — Type DS non confirmé après sélection (tentative ${attempt}/3)`,
+        `Step 5 — Type DS non confirmé après sélection (tentative ${attempt}/3${itemErr ? ` — ${itemErr}` : ""})`,
       );
+      if (itemErr) await trigger.press("Escape").catch(() => {});
       await this.page.waitForTimeout(500);
     }
     return false;
+  }
+
+  /**
+   * True only when Type DS actually shows `label`: rendered
+   * .ui-selectonemenu-label text, or (fallback) the hidden <select>'s value
+   * matching the option code ("DS(01)" → "01"). Never container.textContent().
+   */
+  async _typeDsConfirmed(iframe, label) {
+    const container = iframe.locator("[id*='typeDsId']").first();
+    const shown = await container
+      .locator(".ui-selectonemenu-label")
+      .first()
+      .textContent({ timeout: 3000 })
+      .then((t) => String(t || "").trim())
+      .catch(() => "");
+    if (shown === label) return true;
+    const code = (String(label).match(/\(([^()]+)\)\s*$/) || [])[1] || "";
+    if (!code) return false;
+    const value = await iframe
+      .locator("select[id$='typeDsId_input']")
+      .first()
+      .inputValue({ timeout: 3000 })
+      .then((v) => String(v || "").trim())
+      .catch(() => "");
+    return value === code;
   }
 
   /**
