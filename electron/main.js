@@ -27,6 +27,8 @@ const {
   writeBlockState,
 } = require("../src/badr/badrF5");
 const { acquireRunLock } = require("../src/badr/runLock");
+// F5/BADR rejection alert emails (every refusal, every recovery, every stop).
+const f5Alert = require("../src/badr/badrF5Alert");
 // TEMPORARY (BADR down): PortNet-only mode — every BADR step is skipped, the BADR
 // code stays in place. See config.badr.offline / BADR_OFFLINE.
 const BADR_OFFLINE = !!config.badr.offline;
@@ -442,6 +444,13 @@ let badrRunLock = null;
  * "ipblock" / "sticky").
  */
 async function noteF5HardStop(err, login = false) {
+  // Team alert: an F5 hard stop is never silent (de-duplicated with the stop
+  // alert already sent by the connection for the same error).
+  try {
+    f5Alert.stop(err);
+  } catch {
+    /* an alert problem must never replace the F5 error */
+  }
   const cooldownMin = Number(config.f5?.blockCooldownMin ?? 0);
   if (cooldownMin > 0) {
     await writeBlockState({ reason: err.message, cooldownMin }).catch(() => {});
@@ -593,13 +602,20 @@ async function badrKeepAliveOnce() {
   // Accueil) sends NO request, so the JSF session would still silently expire.
   await badrConn.page
     .reload({ waitUntil: "domcontentloaded", timeout: 30_000 })
-    .catch((reloadErr) =>
+    .catch((reloadErr) => {
       sendLog(
         "warn",
         "BADR",
         `BADR keepalive reload failed: ${reloadErr.message} — trying navigateToAccueil`,
-      ),
-    );
+      );
+      // Team alert: a keepalive reload that never answers is a BADR push-back
+      // (or a blocked/slow BADR) — never let it stay silent.
+      try {
+        f5Alert.signal("keepalive_reload_failed", String(reloadErr?.message || reloadErr));
+      } catch {
+        /* ignore */
+      }
+    });
   // Ends on Accueil (also handles session-expiry redirects after the reload).
   await badrConn.navigateToAccueil();
 }

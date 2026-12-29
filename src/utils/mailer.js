@@ -20,16 +20,21 @@ const log = createLogger("Mailer");
  * @param {string}   opts.text         — plain-text body
  * @param {Array<{path:string,filename?:string}>} [opts.attachments] — files to attach
  *        (entries whose path does not exist are dropped)
+ * @param {string}   [opts.to]         — recipients overriding EMAIL_TO (e.g. the
+ *        F5 alert addresses: a fixed list whatever EMAIL_TO says)
+ * @param {string}   [opts.cc]         — copy overriding EMAIL_CC ("" = no copy)
  * @returns {Promise<boolean>} true if sent
  */
-async function sendNotification({ subject, text, attachments = [] }) {
+async function sendNotification({ subject, text, attachments = [], to, cc }) {
   const { email } = config;
-  if (!email.enabled || !email.user || !email.to) {
+  const dest = to || email.to;
+  if (!email.enabled || !email.user || !dest) {
     log.warn(
       `Email skipped (EMAIL_ENABLED/USER/TO not configured) — subject: "${subject}"`,
     );
     return false;
   }
+  const copy = cc !== undefined ? cc : email.cc;
 
   const validAttachments = (attachments || [])
     .filter((a) => a && a.path && fs.existsSync(a.path))
@@ -48,8 +53,8 @@ async function sendNotification({ subject, text, attachments = [] }) {
 
     await transporter.sendMail({
       from: email.from || email.user,
-      to: email.to,
-      cc: email.cc || undefined,
+      to: dest,
+      cc: copy || undefined,
       subject,
       text,
       attachments: validAttachments,

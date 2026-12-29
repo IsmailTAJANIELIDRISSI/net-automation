@@ -5,6 +5,22 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-29 — BADR F5/rejet : email d'alerte à CHAQUE refus, récupération (même silencieuse) et arrêt
+
+**Demande (utilisateur, 29/12) :** « even the app face f5 rejection and recovery it and remedy i wont know about it … we want to be know about every rejection faces our scripts … so every remedy or something about detection send me mail in "ismail.tajani@medafrica-log.com and medafrica.logistics.express@gmail.com" … in all the app ».
+
+**Décision / réalisation :**
+- `src/badr/badrF5Alert.js` (nouveau) : entonnoir unique d'alertes, 4 types — `detect` (refus F5 : Request Rejected / challenge JS), `remedy` (récupération exécutée + résultat, même silencieuse), `stop` (arrêt F5 fuse/sticky/session/ipblock/login, dédoublonné 2 min quand connection + main signalent la même erreur), `signal` (rejets BADR 429/403, connexion coupée, timeout de navigation, keepalive en échec ; identiques comptés ×N). Regroupement 4 s → 1 mail par rafale, chaque événement listé (heure, type, source/url, support ID, contexte, refus depuis le dernier progrès). Destinataires : `config.f5.alertTo` = les 2 adresses MedAfrica (surcharge `BADR_F5_ALERT_TO`), `cc: ""` (jamais EMAIL_CC). SMTP via `sendNotification({ to, cc })` (mailer.js accepte désormais to/cc par appel). Les erreurs SMTP n'atteignent jamais le flux BADR ; aucun envoi depuis le runner de tests (NODE_TEST_CONTEXT).
+- `src/badr/badrConnection.js` : `f5Alert.detect(info)` dans `watchF5Responses` (chaque refus, y compris popups via `registerPopup`) ; `_f5Stop(message, kind, supportId)` = créer l'erreur BadrF5Error + `f5Alert.stop(err)` (utilisé par throwIfFuse, gotoLoginPage/ipblock, ensureSession/session, recoverStickyRejection, navigateAndLogin sticky/login, navigateToAccueil sticky/rejected) ; `noteF5Stop` → `f5Alert.stop(err)` ; `recoverAfterF5` → `f5Alert.remedy(« Récupération après refus F5 — retour Accueil … », OK/ÉCHEC, {kind, supportId, flow: reason})` ; `recoverStickyRejection` → remedy (sticky + challenge) ; `navigateAndLogin` → remedy (cookies+reload login, challenge login) ; `navigateToAccueil` → remedy (challenge reload).
+- `src/badr/badrPacing.js` : `reportSignal` → `f5Alert.signal(kind, detail)` (429/403, reset, timeout…) même sans pause (blockCooldownMs 0).
+- `electron/main.js` : `noteF5HardStop` → `f5Alert.stop(err)` (dédoublonné) ; `badrKeepAliveOnce` reload échoué → `f5Alert.signal("keepalive_reload_failed", …)`.
+- `src/config/config.js` : `f5.alertTo` (défaut = les 2 adresses, env `BADR_F5_ALERT_TO`). `.env.example` documenté.
+- Tests : `test/badrF5Alert.test.js` (nouveau, 10 tests : destinataires, coalescence detect+remedy+stop, sujets, dédoublonnage des stops, signaux ×N, `watchF5Responses` → vrai mail, `_f5Stop`/`throwIfFuse`/`noteF5Stop`, erreurs SMTP avalées, câblage statique). `npm test` 174/174.
+
+**Files changed:** `src/badr/badrF5Alert.js` (new), `src/badr/badrConnection.js`, `src/badr/badrPacing.js`, `src/utils/mailer.js`, `src/config/config.js`, `electron/main.js`, `.env.example`, `test/badrF5Alert.test.js` (new), `ai-docs/PROGRESS.md`
+
+---
+
 ## 2026-12-27 — BADR Préapurement DS: F5 challenge mid-flow (BlockUI stuck) → abort, Accueil recovery, restart
 
 **Problem (user log 16:44):** the Type DS step passed this run (`Préapurement DS form opened` 16:44:14 → `Lieu de chargement selected: ISTAMBOUL ATATUR` 16:44:43), then F5 answered the PrimeFaces XHRs with the JS challenge page: `F5 'Please enable JavaScript' challenge page served to an XHR (BlockUI will stay up)` on `mainTab:form3:lieuChargCmb_INPUT` (16:44:44 and 16:44:46) then on `mainTab:form3:btnRefPreapOk` (16:44:55, supportId 6961270207318889308). `badrPreapurement.js` had no F5 guard at all (no `badrConn`, no `f5Since`): it kept filling the dead form, clicked OK on a challenged session (more refusals), then sat on `poidsBrutEl.waitFor({ timeout: TIMEOUT })` for 120 s and failed with a generic timeout → `prepareLotAndWeightCheck failed`.

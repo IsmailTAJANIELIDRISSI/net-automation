@@ -42,6 +42,7 @@ const { AsyncLocalStorage } = require("async_hooks");
 const config = require("../config/config");
 const { createLogger } = require("../utils/logger");
 const { logAction } = require("./actionLog");
+const f5Alert = require("./badrF5Alert");
 
 const log = createLogger("BADRPacing");
 
@@ -322,6 +323,10 @@ class BADRPacing extends EventEmitter {
     this._signals = this._signals.filter((t) => now - t < SIGNAL_WINDOW_MS);
     this._signals.push(now);
     this._logLine("SIGNAL", kind, detail);
+    // Team alert: EVERY BADR push-back (429/403, connection reset, navigation
+    // timeout) is emailed to the F5 alert recipients — even when no pause is
+    // applied (blockCooldownMs 0 = no block time).
+    f5Alert.signal(kind, detail);
     // Circuit breaker OFF (blockCooldownMs 0 = default, "no block time"):
     // journal the signal only, never pause.
     if (!(Number(this.cfg.blockCooldownMs) > 0)) {

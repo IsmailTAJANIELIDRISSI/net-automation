@@ -135,6 +135,13 @@ const config = {
     // can refresh / relaunch immediately. Set BADR_BLOCK_COOLDOWN_MIN=<min>
     // to re-enable the startup cooldown file.
     blockCooldownMin: int("BADR_BLOCK_COOLDOWN_MIN", 0),
+    // Recipients of the F5/BADR rejection alert emails (every F5 refusal,
+    // every recovery — even silent — and every hard stop). Default: the
+    // MedAfrica addresses (user decision 27/12). Override with a comma list:
+    // BADR_F5_ALERT_TO=a@x.com,b@y.com
+    alertTo:
+      process.env.BADR_F5_ALERT_TO ||
+      "ismail.tajani@medafrica-log.com, medafrica.logistics.express@gmail.com",
   },
 
   // ── BADR busy / stuck waits (HUMAN_BEHAVIOUR_SPEC.md §10.2) ───────────────
