@@ -5,6 +5,21 @@ _Format: `## YYYY-MM-DD — <title>`_
 
 ---
 
+## 2026-12-30 — Alerte F5/BADR : chaque email nomme l'application (« Portnet app »)
+
+**Demande (utilisateur, 30/12) :** « when alert is sent please mention "Portnet app" because i have more apps and each one has this notf » — plusieurs applications envoient ces alertes, il faut savoir laquelle a écrit.
+
+**Décision / réalisation :**
+- `src/badr/badrF5Alert.js` : `appName()` (config.f5.alertApp, défaut « Portnet app ») ; **sujet** préfixé `[Portnet app] BADR F5 …` (tous types : refus, récupération, arrêt, rejet BADR) ; **corps** : ligne `Application : Portnet app` en tête, phrase « L'application Portnet app a rencontré… » et pied de page `-- MedAfrica — Portnet app — automatisation BADR --`. Export `APP_NAME_DEFAULT` / `appName()`.
+- `src/config/config.js` : `f5.alertApp` (défaut « Portnet app », surcharge `BADR_F5_ALERT_APP=<nom>` pour une autre app).
+- `.env.example` : option `BADR_F5_ALERT_APP` documentée.
+- Tests : `test/badrF5Alert.test.js` (+1 test : préfixe sujet + ligne corps + surcharge config ; sujets existants mis à jour) → `npm test` 175/175.
+- Vérifié en réel : email TEST envoyé via le vrai entonnoir (detect + remedy → flushNow → SMTP), sujet reçu `[Portnet app] BADR F5 — 1 refus F5 + 1 récupération (challenge — EMAIL TEST (aucun refus réel)) — support ID TEST-PORTNET-APP`.
+
+**Files changed:** `src/badr/badrF5Alert.js`, `src/config/config.js`, `.env.example`, `test/badrF5Alert.test.js`, `ai-docs/PROGRESS.md`
+
+---
+
 ## 2026-12-29 — BADR F5/rejet : email d'alerte à CHAQUE refus, récupération (même silencieuse) et arrêt
 
 **Demande (utilisateur, 29/12) :** « even the app face f5 rejection and recovery it and remedy i wont know about it … we want to be know about every rejection faces our scripts … so every remedy or something about detection send me mail in "ismail.tajani@medafrica-log.com and medafrica.logistics.express@gmail.com" … in all the app ».

@@ -142,6 +142,10 @@ const config = {
     alertTo:
       process.env.BADR_F5_ALERT_TO ||
       "ismail.tajani@medafrica-log.com, medafrica.logistics.express@gmail.com",
+    // Which app sent the alert — the team runs several apps that each send
+    // F5/BADR alerts, so every mail names this one (subject + body).
+    // Override per app with BADR_F5_ALERT_APP=<name>.
+    alertApp: process.env.BADR_F5_ALERT_APP || "Portnet app",
   },
 
   // ── BADR busy / stuck waits (HUMAN_BEHAVIOUR_SPEC.md §10.2) ───────────────

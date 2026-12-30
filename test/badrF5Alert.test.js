@@ -40,6 +40,31 @@ test("alert recipients: the two MedAfrica addresses by default (config + module)
   assert.deepEqual(alert.ALERT_TO, TEAM_TO);
 });
 
+test("every alert names the sending app: Portnet app (default) in subject + body", () => {
+  assert.equal(alert.appName(), "Portnet app");
+  assert.equal(alert.APP_NAME_DEFAULT, "Portnet app");
+  assert.equal(config.f5.alertApp, "Portnet app");
+  const subject = alert.subjectFor([
+    { type: "signal", kind: "http429", detail: "429 x" },
+  ]);
+  assert.ok(subject.startsWith("[Portnet app] BADR F5 — "), subject);
+  const body = alert.textFor([
+    { at: Date.now(), type: "signal", kind: "http429", detail: "429 x" },
+  ]);
+  assert.match(body, /^Application : Portnet app$/m);
+  assert.match(body, /L'application Portnet app a rencontré/);
+
+  // Per-app override (BADR_F5_ALERT_APP) — restored right after.
+  const prev = config.f5.alertApp;
+  try {
+    config.f5.alertApp = "Sign app";
+    assert.ok(alert.subjectFor([{ type: "signal", kind: "http429" }]).startsWith("[Sign app] "));
+    assert.match(alert.textFor([{ at: Date.now(), type: "signal", kind: "http429" }]), /^Application : Sign app$/m);
+  } finally {
+    config.f5.alertApp = prev;
+  }
+});
+
 test("detect + remedy + stop coalesce into ONE mail listing EVERY event", async () => {
   const mails = capture();
   alert.detect(
@@ -70,7 +95,10 @@ test("detect + remedy + stop coalesce into ONE mail listing EVERY event", async 
   const m = mails[0];
   assert.equal(m.to, TEAM_TO, "the two alert addresses only");
   assert.equal(m.cc, "", "no EMAIL_CC copy on alerts");
-  assert.match(m.subject, /^BADR F5 ARRET \(login\) — BADR login refused by F5/);
+  assert.match(m.subject, /^\[Portnet app\] BADR F5 ARRET \(login\) — BADR login refused by F5/);
+  assert.match(m.text, /^Application : Portnet app$/m, "the mail names the sending app");
+  assert.match(m.text, /L'application Portnet app a rencontré/);
+  assert.match(m.text, /-- MedAfrica — Portnet app — automatisation BADR --/);
   assert.match(m.text, /REFUS F5 — challenge/);
   assert.match(m.text, /source     : mainTab:form3:lieuChargCmb_INPUT/);
   assert.match(m.text, /support ID : 6961270207318888956/);
@@ -96,7 +124,7 @@ test("detect-only mail: readable subject with kind + source + support ID", async
   assert.equal(mails.length, 1);
   assert.equal(
     mails[0].subject,
-    "BADR F5 — 1 refus F5 (rejected — mainTab:form3:btnRefPreapOk) — support ID 777",
+    "[Portnet app] BADR F5 — 1 refus F5 (rejected — mainTab:form3:btnRefPreapOk) — support ID 777",
   );
   assert.match(mails[0].text, /REFUS F5 — rejected/);
   assert.match(mails[0].text, /Page F5 « Request Rejected »/);
@@ -111,7 +139,7 @@ test("remedy-only mail: subject carries the remedy and outcome", async () => {
   );
   await alert.flushNow();
   assert.equal(mails.length, 1);
-  assert.match(mails[0].subject, /^BADR F5 — 1 récupération — Rejet F5/);
+  assert.match(mails[0].subject, /^\[Portnet app\] BADR F5 — 1 récupération — Rejet F5/);
   assert.match(mails[0].text, /RÉCUPÉRATION F5 — sticky/);
   assert.match(mails[0].text, /→ OK \(état=login\)/);
   assert.match(mails[0].text, /contexte   : Accueil demandé \(rejet tardif\)/);

@@ -13,6 +13,11 @@
  *   • signal — other BADR push-backs (HTTP 429/403, connection reset, nav
  *              timeout) reported by badrPacing.reportSignal.
  *
+ * Every mail names the sending app — "Portnet app" by default (config.f5.alertApp,
+ * BADR_F5_ALERT_APP overrides): the team runs several apps that each send these
+ * alerts, so the subject is prefixed "[Portnet app] " and the body says
+ * "Application : Portnet app".
+ *
  * Events are coalesced for a few seconds (one mail per burst, EVERY event
  * listed with its time, kind, source/url, support ID and context) and sent to
  * the alert recipients (config.f5.alertTo — the two MedAfrica addresses by
@@ -34,6 +39,11 @@ const ALERT_TO = [
   "ismail.tajani@medafrica-log.com",
   "medafrica.logistics.express@gmail.com",
 ].join(", ");
+
+// Which app sent the alert (user decision 29/12): the team runs several apps
+// that each send F5/BADR alerts — every mail must say which one (subject +
+// body). Override per app: BADR_F5_ALERT_APP=<name>.
+const APP_NAME_DEFAULT = "Portnet app";
 
 const FLUSH_DELAY_MS = 4000; // coalesce a burst of refusals into ONE mail
 const MAX_EVENTS_PER_MAIL = 40;
@@ -67,6 +77,17 @@ function recipients() {
   return raw || ALERT_TO;
 }
 
+/** Sending app name: config.f5.alertApp (env BADR_F5_ALERT_APP) or "Portnet app". */
+function appName() {
+  const raw = String(config.f5?.alertApp || APP_NAME_DEFAULT).trim();
+  return raw || APP_NAME_DEFAULT;
+}
+
+/** Subject prefix naming the app: "[Portnet app] ". */
+function appPrefix() {
+  return `[${appName()}] `;
+}
+
 /** Never SMTP from the test runner (tests inject a sender with _setSender). */
 function isTestEnv() {
   return (
@@ -78,11 +99,12 @@ function isTestEnv() {
 
 function subjectFor(events) {
   const count = (t) => events.filter((e) => e.type === t).length;
+  const pre = appPrefix();
   const stopEv = events.find((e) => e.type === "stop");
   if (stopEv) {
     return oneLine(
-      `BADR F5 ARRET (${stopEv.kind || "?"}) — ${stopEv.message || "arrêt F5"}`,
-      150,
+      `${pre}BADR F5 ARRET (${stopEv.kind || "?"}) — ${stopEv.message || "arrêt F5"}`,
+      160,
     );
   }
   const nD = count("detect");
@@ -92,7 +114,7 @@ function subjectFor(events) {
   if (nD) bits.push(`${nD} refus F5`);
   if (nR) bits.push(`${nR} récupération${nR > 1 ? "s" : ""}`);
   if (nS) bits.push(`${nS} rejet${nS > 1 ? "s" : ""} BADR`);
-  let s = `BADR F5 — ${bits.join(" + ") || "événement"}`;
+  let s = `${pre}BADR F5 — ${bits.join(" + ") || "événement"}`;
   if (nD === 1) {
     const d = events.find((e) => e.type === "detect");
     const where = d.source || d.url;
@@ -103,15 +125,17 @@ function subjectFor(events) {
   }
   const sid = events.map((e) => e.supportId).find(Boolean);
   if (sid) s += ` — support ID ${sid}`;
-  return oneLine(s, 160);
+  return oneLine(s, 170);
 }
 
 function textFor(events) {
+  const app = appName();
   const lines = [
     "Bonjour,",
     "",
+    `Application : ${app}`,
     "Alerte automatique BADR / F5 (badr.douane.gov.ma).",
-    "L'application a rencontré un ou plusieurs refus F5 et/ou appliqué une récupération (même silencieuse) :",
+    `L'application ${app} a rencontré un ou plusieurs refus F5 et/ou appliqué une récupération (même silencieuse) :`,
     "",
   ];
   const shown = events.slice(0, MAX_EVENTS_PER_MAIL);
@@ -136,7 +160,7 @@ function textFor(events) {
     "Ces alertes partent à chaque refus F5 détecté, à chaque récupération (même silencieuse) et à chaque arrêt F5.",
     "Si la récupération est OK, aucune action n'est nécessaire. Sinon, vous pouvez rafraîchir / relancer BADR à tout moment (aucun temps de blocage imposé).",
     "",
-    "-- MedAfrica — automatisation BADR --",
+    `-- MedAfrica — ${app} — automatisation BADR --`,
   );
   return lines.join("\n");
 }
@@ -301,6 +325,9 @@ function _pendingCount() {
 
 module.exports = {
   ALERT_TO,
+  APP_NAME_DEFAULT,
+  APP_NAME: APP_NAME_DEFAULT,
+  appName,
   notify,
   detect,
   remedy,
